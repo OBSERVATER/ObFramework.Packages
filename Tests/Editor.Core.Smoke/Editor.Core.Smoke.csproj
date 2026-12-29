@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../Core/ObFramework.Editor.Core/ObFramework.Editor.Core.csproj" />
+    <Compile Include="../../Unity/com.obframework.editor/Editor/Core/*.cs" Link="Unity/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>
