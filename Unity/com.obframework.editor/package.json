@@ -1,0 +1,8 @@
+{
+  "name": "com.obframework.editor",
+  "version": "1.0.0",
+  "displayName": "ObFramework Editor",
+  "description": "UI binding, prefab validation, registry generation and editor status for ObFramework.",
+  "unity": "2022.3",
+  "author": { "name": "ObFramework" }
+}
