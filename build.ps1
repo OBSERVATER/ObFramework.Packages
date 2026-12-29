@@ -65,6 +65,12 @@ foreach ($name in 'addons/obf/plugin.cfg','addons/obf/ObfGodotEditor.cs','obf-ui
     $godotFiles.Add($name, "$godot/$name")
 }
 
+if (![IO.File]::ReadAllText($status).Contains('CommunicationServer')) {
+    throw 'Missing editor status transport.'
+}
+foreach ($name in 'ObfBatchValidation','ObfUnityStatus','ObfUiMenus','ObfUiBindingTableWindow','ObfUiGeneration') {
+    if (!$unityFiles.ContainsKey("$upm/Editor/$name.cs")) { throw "Missing Unity editor tool $name" }
+}
 $plugin = [IO.File]::ReadAllText($godotFiles['addons/obf/ObfGodotEditor.cs'])
 foreach ($api in 'ISerializationListener','IsPlayingScene()','EditorStatusHost','ObFramework.Plugins.UI.UIViewRegistry') {
     if (!$plugin.Contains($api)) { throw "Godot editor is missing $api" }
