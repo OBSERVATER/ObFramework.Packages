@@ -68,7 +68,7 @@ foreach ($name in 'addons/obf/plugin.cfg','addons/obf/ObfGodotEditor.cs','obf-ui
 if (![IO.File]::ReadAllText($status).Contains('CommunicationServer')) {
     throw 'Missing editor status transport.'
 }
-foreach ($name in 'ObfBatchValidation','ObfUnityStatus','ObfUiMenus','ObfUiBindingTableWindow','ObfUiGeneration') {
+foreach ($name in 'ObfUnityStatus','ObfUiMenus','ObfUiBindingTableWindow','ObfUiGeneration') {
     if (!$unityFiles.ContainsKey("$upm/Editor/$name.cs")) { throw "Missing Unity editor tool $name" }
 }
 $plugin = [IO.File]::ReadAllText($godotFiles['addons/obf/ObfGodotEditor.cs'])

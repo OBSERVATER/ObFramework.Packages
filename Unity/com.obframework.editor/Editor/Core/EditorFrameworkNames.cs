@@ -30,7 +30,7 @@ namespace ObFramework.Editor.Core
         public const string RelayCommandAttribute = "ObFramework.Plugins.UI.RelayCommand";
 
         /// <summary>Window-to-View/contract attribute consumed by the Unity binding generator.</summary>
-        public const string BindViewAttribute = "ObFramework.Integrated.ViewBinding.BindView";
+        public const string BindViewAttribute = "ObFramework.Core.ViewBinding.BindView";
 
         /// <summary>Serialized window field attribute for data bindings.</summary>
         public const string UIBindDataAttribute = "ObFramework.Adapter.Unity.ViewBinding.UIBindData";

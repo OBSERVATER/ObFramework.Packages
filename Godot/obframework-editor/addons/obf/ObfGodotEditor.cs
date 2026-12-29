@@ -134,7 +134,7 @@ public partial class ObfGodotEditor : EditorPlugin, ISerializationListener
         var sb = new StringBuilder();
         sb.AppendLine("using Godot;").AppendLine("using ObFramework.Core;")
             .AppendLine("using ObFramework.Plugins.UI;").AppendLine("using ObFramework.Plugins.Godot.UI;")
-            .AppendLine("using ObFramework.Integrated.ViewBinding;").AppendLine("using ObFramework.Plugins.UI.Controls;");
+            .AppendLine("using ObFramework.Core.ViewBinding;").AppendLine("using ObFramework.Plugins.UI.Controls;");
         if (w.Namespace.Length > 0) sb.AppendLine($"namespace {w.Namespace}").AppendLine("{");
         sb.AppendLine($"[BindView(typeof({w.View}), typeof(global::{w.Contract}))]")
             .AppendLine($"public partial class {w.Window} : AUIWindow, global::{w.Contract}").AppendLine("{")

@@ -25,7 +25,7 @@ namespace ObFramework.Adapter.Unity.EditorTools
         public const string Title = "OBF UI Registry";
         public const string DefaultNamespace = "Game.Generated.UI";
 
-        private const string BindViewAttributeFullName = "ObFramework.Integrated.ViewBinding.BindViewAttribute";
+        private const string BindViewAttributeFullName = "ObFramework.Core.ViewBinding.BindViewAttribute";
         // Reflection-based base-type checks (the Editor asmdef does not reference the runtime adapter
         // assemblies); these names are part of the deployed framework contract.
         private const string WindowBaseTypeFullName = "ObFramework.Plugins.Unity.UI.AUIWindow";
