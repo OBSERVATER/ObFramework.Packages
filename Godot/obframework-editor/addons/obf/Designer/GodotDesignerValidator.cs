@@ -56,7 +56,7 @@ namespace ObFramework.GodotEditor.Designer
                 diagnostics.Add(Error("OBFD008", $"Architecture 类型 '{architecture}' 不是合法的完整 C# 类型名。", "ArchitectureType"));
             }
 
-            if (!EditorNaming.TryNormalizeLevel(config.Level, out _))
+            if (!config.IsComponent && !EditorNaming.TryNormalizeLevel(config.Level, out _))
                 diagnostics.Add(Error("OBFD009", $"UI 层级 '{config.Level}' 无效；仅支持 Scene、Common 或 Overlay。", "Level"));
 
             if (!UISetupPaths.TryNormalizeModuleRelative(config.ScriptDirectory, "脚本输出目录", out _, out var dirError))
@@ -72,7 +72,7 @@ namespace ObFramework.GodotEditor.Designer
                 return diagnostics;
             }
 
-            var seenFields = new HashSet<string>(StringComparer.Ordinal);
+            var seenFields = new Dictionary<string, string>(StringComparer.Ordinal);
             var seenNodePaths = new HashSet<string>(StringComparer.Ordinal);
             var dataPropertyTypes = new Dictionary<string, string>(StringComparer.Ordinal);
             var twoWayWriters = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -120,8 +120,19 @@ namespace ObFramework.GodotEditor.Designer
                 var fieldName = (entry.FieldName ?? string.Empty).Trim();
                 if (!EditorNaming.IsValidIdentifier(fieldName))
                     diagnostics.Add(Error("OBFD107", $"字段名 '{fieldName}' 不是合法的 C# 标识符。", nodePath));
-                else if (!seenFields.Add(fieldName))
-                    diagnostics.Add(Error("OBFD108", $"字段名 '{fieldName}' 重复。", nodePath));
+                else if (seenFields.TryGetValue(fieldName, out var firstPath))
+                    diagnostics.Add(Error("OBFD108", $"字段名 '{fieldName}' 与 '{firstPath}' 重复。请修改字段名或忽略候选。", nodePath));
+                else
+                    seenFields.Add(fieldName, nodePath);
+
+                if (entry.Kind == GodotDesignerBindingKind.Component || entry.ControlType == "AUIComponent")
+                {
+                    if (entry.Kind != GodotDesignerBindingKind.Component || entry.ControlType != "AUIComponent" ||
+                        entry.Mode != GodotDesignerBindMode.OneWay || !string.IsNullOrEmpty(entry.Format) ||
+                        !string.IsNullOrEmpty(entry.MemberName))
+                        diagnostics.Add(Error("OBFD121", "子组件只支持原生组件引用。", nodePath));
+                    continue;
+                }
 
                 var memberName = (entry.MemberName ?? string.Empty).Trim();
                 if (entry.Kind == GodotDesignerBindingKind.Command)

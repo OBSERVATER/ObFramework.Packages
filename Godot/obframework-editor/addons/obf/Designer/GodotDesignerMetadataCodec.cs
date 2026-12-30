@@ -103,6 +103,7 @@ namespace ObFramework.GodotEditor.Designer
             var copy = new GodotDesignerConfig
             {
                 Version = source.Version,
+                IsComponent = source.IsComponent,
                 Namespace = source.Namespace ?? string.Empty,
                 ViewName = source.ViewName ?? string.Empty,
                 WindowName = source.WindowName ?? string.Empty,

@@ -10,6 +10,7 @@ namespace ObFramework.GodotEditor.Designer
     {
         Data = 0,
         Command = 1,
+        Component = 2,
     }
 
     internal enum GodotDesignerBindMode
@@ -35,6 +36,7 @@ namespace ObFramework.GodotEditor.Designer
         public string WindowName { get; set; } = string.Empty;
         public string ContractName { get; set; } = string.Empty;
         public string ArchitectureType { get; set; } = string.Empty;
+        public bool IsComponent { get; set; }
         public string Level { get; set; } = "Common";
         public string ScriptDirectory { get; set; } = "UI";
         public List<GodotDesignerBindingEntry> Bindings { get; set; } = new();
@@ -129,6 +131,7 @@ namespace ObFramework.GodotEditor.Designer
         // Mirrors ObFramework.Generator.Godot/GodotControlResolver.cs and UIBindingPlanner rules.
         private static readonly Dictionary<string, GodotDesignerControlSpec> Specs = new(StringComparer.Ordinal)
         {
+            ["AUIComponent"] = new("AUIComponent", false, false, false, "string", GodotDesignerBindMode.OneWay, Array.Empty<string>(), Array.Empty<string>()),
             ["Label"] = new("Label", supportsData: true, supportsTwoWay: false, supportsCommand: false,
                 "string", GodotDesignerBindMode.OneWay, Array.Empty<string>(), AllDataTypes),
             ["RichTextLabel"] = new("RichTextLabel", supportsData: true, supportsTwoWay: false, supportsCommand: false,
@@ -176,6 +179,13 @@ namespace ObFramework.GodotEditor.Designer
         {
             if (!TryGet(controlType, out var spec))
                 throw new NotSupportedException($"Unsupported Godot control type: {controlType}");
+
+            if (controlType == "AUIComponent")
+                return new GodotDesignerBindingEntry
+                {
+                    NodePath = nodePath, ControlType = controlType, FieldName = DefaultFieldName(nodeName),
+                    Kind = GodotDesignerBindingKind.Component,
+                };
 
             if (spec.SupportsCommand && !spec.SupportsData)
             {

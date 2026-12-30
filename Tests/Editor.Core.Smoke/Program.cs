@@ -334,6 +334,39 @@ try
     File.WriteAllText(diskView, edited);
     var rerun = Run(config);
     Check(rerun.Success && rerun.Files.All(f => !f.IsModified), "No write after editing the method implementation.");
+    var incoming = new[]
+    {
+        new GodotDesignerSceneNodeInfo("VBox/PlayerNameInput", "LineEdit"),
+        new GodotDesignerSceneNodeInfo("Detail/VolumeLabel", "Label"),
+        new GodotDesignerSceneNodeInfo("Other/VolumeLabel", "Label"),
+        new GodotDesignerSceneNodeInfo("Detail/Inventory", "AUIComponent"),
+        new GodotDesignerSceneNodeInfo("Detail/BtnSubmit", "Button"),
+    };
+    var draft = GodotDesignerBatch.Preview(config, incoming, rerun.Members);
+    Check(draft.Bindings.Count == 8 && draft.Bindings[0].MemberName == "PlayerName" &&
+        draft.Bindings[4].MemberName == "Volume" && draft.Bindings[4].DataType == "float" &&
+        draft.Bindings[6].Kind == GodotDesignerBindingKind.Component &&
+        draft.Bindings.Count(b => GodotDesignerBatch.ReferenceKey(b) == "SubmitCommand") == 2,
+        "Keep explicit mappings and infer data, events and child references from the selection.");
+    Check(Run(draft).Diagnostics.Any(d => d.Code == "OBFD108" && d.Target == "Other/VolumeLabel") &&
+        Run(config).Files.All(f => !f.IsModified), "Ambiguous fields block all writes.");
+    draft.Bindings.RemoveAt(5);
+    draft.Bindings[4].FieldName = "_detailVolume";
+    Check(GodotDesignerMetadataCodec.Serialize(config) == json1, "Discarding an edited draft leaves the original intact.");
+    draft.IsComponent = true;
+    draft.WindowName = "PlayerPanel";
+    Check(GodotDesignerMetadataCodec.TryDeserialize(GodotDesignerMetadataCodec.Serialize(draft), out var reopened, out _)
+        && reopened.IsComponent && Run(reopened).Success, "Apply component metadata and generate.");
+    var repeat = Run(reopened);
+    Check(repeat.Success && repeat.Files.All(f => !f.IsModified), "Regenerate a component containing a child reference.");
+    const string hand = @"namespace Game.UI { public partial class PlayerPanel : AUIComponent {
+        [UIBindData(nameof(PlayerView.Volume), Mode = UIBindMode.TwoWay)]
+        [UIBindData(nameof(PlayerView.PlayerName), Target = ""Text"")] private LineEdit _manual;
+    } }";
+    var writerCollision = GodotDesignerCodeGenerator.Generate(draft, "res://Panel.tscn",
+        new GodotDesignerExistingSources { WindowManualSource = hand });
+    Check(!writerCollision.Success && writerCollision.Diagnostics.Any(d => d.Code == "OBFD120" && d.Target == "VBox/VolumeSlider"),
+        "Detect a manual writer even when the same field also has a different data target.");
     var oldOutput = File.ReadAllText(diskGen);
     var oldWindow = File.ReadAllText(diskWindow);
     Check(!Run(changed).Success && File.ReadAllText(diskWindow) == oldWindow, "Preflight failure protects the window.");

@@ -115,7 +115,7 @@ namespace ObFramework.GodotEditor.Designer
                     plan.Previous.HasContract, plan.Properties, plan.Commands))
                 diagnostics.Add(new GodotDesignerDiagnostic(GodotDesignerSeverity.Error, "OBFD210",
                     $"无法确认 '{viewGenPath}' 是当前 View 的未修改生成文件。请检查重命名、接口或自定义代码。", viewGenPath));
-            plan.Merge(config.Bindings);
+            plan.Merge(config.Bindings, config.IsComponent);
             if (GodotDesignerValidator.HasErrors(diagnostics))
                 return new GodotDesignerGenerationResult(false, Array.Empty<GodotGeneratedFile>(), diagnostics);
 
@@ -158,7 +158,7 @@ namespace ObFramework.GodotEditor.Designer
             else
             {
                 files.Add(new GodotGeneratedFile(windowManualPath, GodotGeneratedFileRole.WindowManual,
-                    BuildWindowManualTemplate(ns, windowName), isProtectedManual: true, isModified: true));
+                    BuildWindowManualTemplate(ns, windowName, config.IsComponent), isProtectedManual: true, isModified: true));
             }
 
             // 4. Generated Window native references and binding attributes (C# 9 compatible).
@@ -174,7 +174,7 @@ namespace ObFramework.GodotEditor.Designer
 
             var windowGenContent = BuildWindowGeneratedSource(
                 ns, viewName, windowName, contractName, architecture, level, sceneResPath,
-                config.Bindings, emitReadyOverride: !manualWindowOverridesReady);
+                config.Bindings, config.IsComponent, emitReadyOverride: !manualWindowOverridesReady);
             var windowGenModified = !string.Equals(NormalizeLf(existing.WindowGeneratedSource), windowGenContent, StringComparison.Ordinal);
             files.Add(new GodotGeneratedFile(windowGenPath, GodotGeneratedFileRole.WindowGenerated,
                 windowGenContent, isProtectedManual: false, isModified: windowGenModified));
@@ -208,7 +208,7 @@ namespace ObFramework.GodotEditor.Designer
             return NormalizeLf(sb.ToString())!;
         }
 
-        private static string BuildWindowManualTemplate(string ns, string windowName)
+        private static string BuildWindowManualTemplate(string ns, string windowName, bool component)
         {
             var sb = new StringBuilder();
             sb.AppendLine("#nullable enable");
@@ -221,7 +221,7 @@ namespace ObFramework.GodotEditor.Designer
                 sb.AppendLine("{");
                 indent = "    ";
             }
-            sb.Append(indent).Append("public partial class ").Append(windowName).AppendLine(" : AUIWindow");
+            sb.Append(indent).Append("public partial class ").Append(windowName).AppendLine(component ? " : AUIComponent" : " : AUIWindow");
             sb.Append(indent).AppendLine("{");
             sb.Append(indent).AppendLine("}");
             if (ns.Length > 0)
@@ -307,7 +307,7 @@ namespace ObFramework.GodotEditor.Designer
             string level,
             string sceneResPath,
             IReadOnlyList<GodotDesignerBindingEntry> bindings,
-            bool emitReadyOverride)
+            bool component, bool emitReadyOverride)
         {
             var ordered = bindings
                 .OrderBy(b => b.FieldName.Trim(), StringComparer.Ordinal)
@@ -338,7 +338,7 @@ namespace ObFramework.GodotEditor.Designer
                 .Append(viewName).Append("), typeof(").Append(contractName).AppendLine("))]");
             sb.Append(indent)
                 .Append("public partial class ").Append(windowName)
-                .Append(" : global::ObFramework.Plugins.Godot.UI.AUIWindow, ").AppendLine(contractName);
+                .Append(" : global::ObFramework.Plugins.Godot.UI.").Append(component ? "AUIComponent, " : "AUIWindow, ").AppendLine(contractName);
             sb.Append(indent).AppendLine("{");
 
             sb.Append(memberIndent).AppendLine("public override global::ObFramework.Core.IArchitecture GetArchitecture()");
@@ -354,9 +354,17 @@ namespace ObFramework.GodotEditor.Designer
                 sb.Append(bodyIndent).Append("=> global::").Append(architecture).AppendLine(".Interface;");
             }
 
-            sb.AppendLine();
-            sb.Append(memberIndent).AppendLine("public override global::ObFramework.Plugins.UI.EUILevel Level");
-            sb.Append(bodyIndent).Append("=> global::ObFramework.Plugins.UI.EUILevel.").Append(level).AppendLine(";");
+            if (!component)
+            {
+                sb.AppendLine();
+                sb.Append(memberIndent).AppendLine("public override global::ObFramework.Plugins.UI.EUILevel Level");
+                sb.Append(bodyIndent).Append("=> global::ObFramework.Plugins.UI.EUILevel.").Append(level).AppendLine(";");
+            }
+
+            static string NativeType(GodotDesignerBindingEntry entry) =>
+                entry.Kind == GodotDesignerBindingKind.Component
+                    ? "global::ObFramework.Plugins.Godot.UI.AUIComponent"
+                    : "global::Godot." + entry.ControlType;
 
             foreach (var entry in ordered)
             {
@@ -369,7 +377,7 @@ namespace ObFramework.GodotEditor.Designer
                         .Append("[global::ObFramework.Plugins.UI.Controls.UIBindCommandAttribute(nameof(")
                         .Append(viewName).Append('.').Append(commandName).AppendLine("))]");
                 }
-                else
+                else if (entry.Kind == GodotDesignerBindingKind.Data)
                 {
                     sb.Append(memberIndent)
                         .Append("[global::ObFramework.Plugins.UI.Controls.UIBindDataAttribute(nameof(")
@@ -381,7 +389,7 @@ namespace ObFramework.GodotEditor.Designer
                     sb.AppendLine(")]");
                 }
                 sb.Append(memberIndent)
-                    .Append("private global::Godot.").Append(entry.ControlType)
+                    .Append("private ").Append(NativeType(entry))
                     .Append(' ').Append(entry.FieldName.Trim()).AppendLine(" = null!;");
             }
 
@@ -403,7 +411,7 @@ namespace ObFramework.GodotEditor.Designer
             {
                 sb.Append(bodyIndent)
                     .Append(entry.FieldName.Trim())
-                    .Append(" ??= GetNodeOrNull<global::Godot.").Append(entry.ControlType).Append(">(")
+                    .Append(" ??= GetNodeOrNull<").Append(NativeType(entry)).Append(">(")
                     .Append(EditorNaming.ToCSharpStringLiteral(entry.NodePath.Trim()))
                     .AppendLine(");");
             }

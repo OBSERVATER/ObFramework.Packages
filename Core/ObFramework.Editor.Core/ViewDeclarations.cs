@@ -31,7 +31,10 @@ namespace ObFramework.Editor.Core
         private readonly string? _contract;
         public readonly Dictionary<string, Member> Members = new Dictionary<string, Member>(StringComparer.Ordinal);
         public readonly HashSet<string> Hooks = new HashSet<string>(StringComparer.Ordinal);
-        public readonly Dictionary<string, string> Bindings = new Dictionary<string, string>(StringComparer.Ordinal);
+        public readonly Dictionary<string, List<string>> Bindings = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        public readonly HashSet<string> ComponentFields = new HashSet<string>(StringComparer.Ordinal);
+        public readonly HashSet<string> TwoWaySources = new HashSet<string>(StringComparer.Ordinal);
+        public string? UiBase { get; private set; }
         public bool NonPartialContract { get; private set; }
         public bool HasContract { get; private set; }
         public bool OverridesReady { get; private set; }
@@ -246,6 +249,12 @@ namespace ObFramework.Editor.Core
                             _owner.Error = "Missing class body for " + _owner._name;
                             return;
                         }
+                        if (At(i + 2) == ":")
+                        {
+                            var baseName = Join(i + 3, open).Split(',')[0].Split('.').Last();
+                            if (baseName == "AUIComponent" || baseName == "AUIWindow")
+                                _owner.UiBase = baseName;
+                        }
                         _owner.BodyStart = _positions[open] + 1;
                         _owner.BodyEnd = _positions[close];
                         for (var m = open + 1; m < close;) m = ReadMember(m, close);
@@ -259,7 +268,7 @@ namespace ObFramework.Editor.Core
                 var i = start;
                 var observable = false;
                 var relay = false;
-                string? binding = null;
+                List<string>? bindings = null;
                 while (At(i) == "[")
                 {
                     var after = Next(i);
@@ -276,8 +285,23 @@ namespace ObFramework.Editor.Core
                         if (attr.StartsWith(prefix, StringComparison.Ordinal)) attr = attr.Substring(prefix.Length);
                         observable |= attr == "ObservableProperty" || attr == "ObservablePropertyAttribute";
                         relay |= attr == "RelayCommand" || attr == "RelayCommandAttribute";
-                        if (At(a).StartsWith("UIBind", StringComparison.Ordinal) && At(a + 2) == "nameof")
-                            binding = At(Next(a + 3) - 2);
+                        if (At(a).StartsWith("UIBind", StringComparison.Ordinal) && At(a + 1) == "(")
+                        {
+                            var arg = At(a + 2);
+                            var source = arg == "nameof" ? At(Next(a + 3) - 2) :
+                                arg.StartsWith("\"", StringComparison.Ordinal) ? arg.Trim('"') : "";
+                            if (source.Length == 0) continue;
+                            (bindings ??= new List<string>()).Add(source);
+                            for (var p = a + 2; p < Next(a + 1) - 1; p = Next(p))
+                            {
+                                if (At(p) == "Mode" && At(p + 1) == "=")
+                                {
+                                    var value = p + 2;
+                                    while (At(value + 1) == "." || At(value + 1) == "::") value += 2;
+                                    if (At(value) == "TwoWay") _owner.TwoWaySources.Add(source);
+                                }
+                            }
+                        }
                     }
                     i = after;
                 }
@@ -310,7 +334,9 @@ namespace ObFramework.Editor.Core
                 var type = Join(first, i - 1);
                 if (_aliases.TryGetValue(type, out var resolved)) type = resolved;
                 var member = _owner.Reserve(name);
-                if (binding != null) _owner.Bindings[name] = binding;
+                if (bindings != null) _owner.Bindings[name] = bindings;
+                if (type == "ObFramework.Plugins.Godot.UI.AUIComponent" && At(i) == "=")
+                    _owner.ComponentFields.Add(name);
                 if (type == "class")
                 {
                     var open = i;

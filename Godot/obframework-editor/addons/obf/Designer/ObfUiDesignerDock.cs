@@ -18,6 +18,10 @@ public partial class ObfUiDesignerDock : EditorDock
     private EditorSelection? _selection;
     private bool _subscribed;
     private bool _updatingUi;
+    private bool _preview;
+    private Button _applyPreview = null!;
+    private Button _cancelPreview = null!;
+    private CheckButton _component = null!;
 
     private Node? _sceneRoot;
     private string _sceneFilePath = string.Empty;
@@ -187,7 +191,7 @@ public partial class ObfUiDesignerDock : EditorDock
 
         _toggleContextButton = new CheckButton
         {
-            Text = "Window / View 配置",
+            Text = "窗口或组件 / View 配置",
             ButtonPressed = true,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
         };
@@ -200,8 +204,12 @@ public partial class ObfUiDesignerDock : EditorDock
         var grid = new GridContainer { Columns = 2, SizeFlagsHorizontal = SizeFlags.ExpandFill };
         _contextPanel.AddChild(grid);
 
+        grid.AddChild(new Label { Text = "根节点类型:" });
+        _component = new CheckButton { Text = "作为组件" };
+        _component.Toggled += pressed => OnContextFieldChanged(string.Empty);
+        grid.AddChild(_component);
         _viewNameEdit = AddFieldRow(grid, "View:", "例如 PlayerView", OnContextFieldChanged);
-        _windowNameEdit = AddFieldRow(grid, "Window:", "例如 PlayerWindow", OnContextFieldChanged);
+        _windowNameEdit = AddFieldRow(grid, "表现类:", "例如 PlayerWindow", OnContextFieldChanged);
         _namespaceEdit = AddFieldRow(grid, "命名空间:", "例如 Game.UI", OnContextFieldChanged);
         _contractNameEdit = AddFieldRow(grid, "Contract:", "例如 IPlayerContract", OnContextFieldChanged);
         _architectureEdit = AddFieldRow(grid, "Architecture:", "例如 Game.GameArchitecture", OnContextFieldChanged);
@@ -260,10 +268,16 @@ public partial class ObfUiDesignerDock : EditorDock
         _tabs.AddChild(bindingTab);
 
         var toolbar = new HFlowContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        _addSelectedButton = new Button { Text = "添加选中控件", TooltipText = "将 SceneTree 中选中的受支持控件加入绑定列表" };
+        _addSelectedButton = new Button { Text = "预览选中控件", TooltipText = "将 SceneTree 中选中的受支持控件加入绑定列表" };
         _addSelectedButton.Pressed += OnAddSelectedControlsPressed;
         toolbar.AddChild(_addSelectedButton);
 
+        _applyPreview = new Button { Text = "应用预览" };
+        _applyPreview.Pressed += OnApplyPreviewPressed;
+        toolbar.AddChild(_applyPreview);
+        _cancelPreview = new Button { Text = "取消预览" };
+        _cancelPreview.Pressed += OnCancelPreviewPressed;
+        toolbar.AddChild(_cancelPreview);
         _refreshButton = new Button { Text = "刷新校验", TooltipText = "重新扫描当前场景节点并校验所有绑定引用" };
         _refreshButton.Pressed += OnRefreshPressed;
         toolbar.AddChild(_refreshButton);
@@ -271,7 +285,7 @@ public partial class ObfUiDesignerDock : EditorDock
 
         bindingTab.AddChild(new Label
         {
-            Text = "提示：也可直接从 SceneTree 拖放控件到本面板。",
+            Text = "从场景树拖入控件或带组件配置的子节点，预览时可逐行修改或忽略。",
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
         });
@@ -286,6 +300,8 @@ public partial class ObfUiDesignerDock : EditorDock
             SizeFlagsVertical = SizeFlags.ExpandFill,
             CustomMinimumSize = new Vector2(0, 148),
         };
+        _bindingTree.SetDragForwarding(default, Callable.From<Vector2, Variant, bool>(_CanDropData),
+            Callable.From<Vector2, Variant>(_DropData));
         _bindingTree.SetColumnTitle(0, "节点");
         _bindingTree.SetColumnTitle(1, "控件");
         _bindingTree.SetColumnTitle(2, "属性/命令");
@@ -342,6 +358,7 @@ public partial class ObfUiDesignerDock : EditorDock
         _entryKindOption = new OptionButton { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         _entryKindOption.AddItem("Data", (int)GodotDesignerBindingKind.Data);
         _entryKindOption.AddItem("Command", (int)GodotDesignerBindingKind.Command);
+        _entryKindOption.AddItem("子组件", (int)GodotDesignerBindingKind.Component);
         _entryKindOption.ItemSelected += _ => OnEntryKindChanged();
         editGrid.AddChild(_entryKindOption);
 
@@ -377,16 +394,15 @@ public partial class ObfUiDesignerDock : EditorDock
         _removeBindingButton.Pressed += OnRemoveBindingPressed;
         _editorPanel.AddChild(_removeBindingButton);
 
-        // Event extension tab: honestly shows existing Button -> Command bindings and Ticket #18 boundary.
         var eventTab = new VBoxContainer
         {
-            Name = "事件 (扩展)",
+            Name = "事件与子组件",
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             SizeFlagsVertical = SizeFlags.ExpandFill,
         };
         eventTab.AddChild(new Label
         {
-            Text = "当前版本（Ticket #15）通过控件列表支持 Button → [UIBindCommand] 命令绑定。\n通用事件绑定、值转换器及嵌套路径编辑将在后续 Ticket #18 接入。",
+            Text = "点击条目编辑按钮命令或子组件引用。创建子组件时，选中其根节点，点击「用选中」，勾选「作为组件」并保存，再切回父级拖入该节点。",
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
         });
         _eventCommandList = new ItemList
@@ -458,6 +474,7 @@ public partial class ObfUiDesignerDock : EditorDock
         _sceneFilePath = string.Empty;
         _windowRoot = null;
         _windowCandidates.Clear();
+        _preview = false;
         _config = new GodotDesignerConfig();
         _diagnostics = new List<GodotDesignerDiagnostic>();
         _selectedIndex = -1;
@@ -490,23 +507,24 @@ public partial class ObfUiDesignerDock : EditorDock
     {
         if (!GodotObject.IsInstanceValid(node))
             return;
-        if (node is Control)
+        if (node is Control || node.HasMeta(GodotDesignerMetadataCodec.MetadataKey))
             results.Add(node);
-        // Include scene root or Control sub-nodes carrying explicit metadata (avoid listing every tiny widget unless selected explicitly).
-        if (results.Count == 0 && node.HasMeta(GodotDesignerMetadataCodec.MetadataKey))
-            results.Add(node);
-        if (node is Control)
+
+        void CollectNested(Node parent)
         {
-            foreach (var child in node.GetChildren())
+            foreach (var child in parent.GetChildren())
             {
                 if (child is Control && child.HasMeta(GodotDesignerMetadataCodec.MetadataKey))
                     results.Add(child);
+                CollectNested(child);
             }
         }
+        CollectNested(node);
     }
 
     private void LoadConfigFromWindowRoot()
     {
+        _preview = false;
         _config = new GodotDesignerConfig();
         if (_windowRoot == null || !GodotObject.IsInstanceValid(_windowRoot))
             return;
@@ -540,9 +558,9 @@ public partial class ObfUiDesignerDock : EditorDock
 
     private void OnWindowSelected(long index)
     {
-        if (_updatingUi || index < 0 || index >= _windowCandidates.Count)
+        if (_updatingUi || index < 0 || index >= _windowSelector.ItemCount)
             return;
-        var candidate = _windowCandidates[(int)index];
+        var candidate = _windowCandidates[_windowSelector.GetItemId((int)index)];
         if (!GodotObject.IsInstanceValid(candidate))
         {
             LoadSceneContext(EditorInterface.Singleton.GetEditedSceneRoot());
@@ -587,6 +605,7 @@ public partial class ObfUiDesignerDock : EditorDock
     private GodotDesignerConfig ReadContextFields()
     {
         var next = GodotDesignerMetadataCodec.Clone(_config);
+        next.IsComponent = _component.ButtonPressed;
         next.ViewName = _viewNameEdit.Text.Trim();
         next.WindowName = _windowNameEdit.Text.Trim();
         next.Namespace = _namespaceEdit.Text.Trim();
@@ -600,13 +619,14 @@ public partial class ObfUiDesignerDock : EditorDock
 
     private void OnSaveConfigPressed()
     {
+        if (_preview) return;
         if (_windowRoot == null || !GodotObject.IsInstanceValid(_windowRoot))
         {
             _resultLabel.Text = "没有可写入元数据的窗口根节点。";
             return;
         }
         CommitConfig(ReadContextFields(), "OBF: 保存 UI Designer 绑定配置", persistDefaults: true);
-        _resultLabel.Text = $"已将配置写入 '{_windowRoot.Name}' 的 metadata/{GodotDesignerMetadataCodec.MetadataKey}，请保存场景（Ctrl+S）。";
+        if (!_preview) _resultLabel.Text = $"已将配置写入 '{_windowRoot.Name}' 的 metadata/{GodotDesignerMetadataCodec.MetadataKey}，请保存场景（Ctrl+S）。";
     }
 
     private void OnAddSelectedControlsPressed()
@@ -625,57 +645,50 @@ public partial class ObfUiDesignerDock : EditorDock
             return;
         }
 
-        var next = GodotDesignerMetadataCodec.Clone(_config);
-        var usedFields = new HashSet<string>(next.Bindings.Select(b => b.FieldName), StringComparer.Ordinal);
-        var existingPaths = new HashSet<string>(next.Bindings.Select(b => b.NodePath), StringComparer.Ordinal);
-        var added = 0;
-        var skipped = new List<string>();
-
-        foreach (var node in nodes)
+        var candidates = nodes.Where(n => GodotObject.IsInstanceValid(n) && _windowRoot.IsAncestorOf(n))
+            .Select(n => new GodotDesignerSceneNodeInfo(_windowRoot.GetPathTo(n).ToString(),
+                ResolveSupportedControlType(n) ?? string.Empty)).ToList();
+        var context = ReadContextFields();
+        var probe = GodotDesignerMetadataCodec.Clone(context);
+        probe.Bindings.Clear();
+        var members = RunDesigner(probe, write: false).Members;
+        var next = GodotDesignerBatch.Preview(context, candidates, members);
+        var added = next.Bindings.Count - context.Bindings.Count;
+        if (added == 0)
         {
-            if (!GodotObject.IsInstanceValid(node) || node == _windowRoot || !_windowRoot.IsAncestorOf(node))
-            {
-                skipped.Add($"{node?.Name}: 不是当前窗口节点的子节点");
-                continue;
-            }
-            var controlType = ResolveSupportedControlType(node);
-            if (controlType == null)
-            {
-                skipped.Add($"{node.Name}: 不支持的控件类型 ({node.GetClass()})");
-                continue;
-            }
-            var relPath = _windowRoot.GetPathTo(node).ToString();
-            if (!existingPaths.Add(relPath))
-            {
-                skipped.Add($"{node.Name}: 已在绑定列表中");
-                continue;
-            }
-
-            var entry = GodotDesignerControlCatalog.CreateDefaultEntry(relPath, node.Name.ToString(), controlType);
-            // Ensure unique generated field name when multiple nodes share a name in different subtrees.
-            var baseField = entry.FieldName;
-            var suffix = 2;
-            while (!usedFields.Add(entry.FieldName))
-                entry.FieldName = baseField + suffix++;
-
-            next.Bindings.Add(entry);
-            added++;
+            _resultLabel.Text = "没有新候选。已配置、根节点以外或不支持的控件会被跳过。";
+            RunDesigner(context, write: false);
+            RefreshUi();
+            return;
         }
+        _selectedIndex = context.Bindings.Count;
+        ShowPreview(next);
+        _resultLabel.Text = $"新增 {added} 个候选，跳过 {nodes.Count - added} 个。可修改或忽略，应用后才写入。";
+    }
 
-        if (added > 0)
-        {
-            _selectedIndex = next.Bindings.Count - 1;
-            CommitConfig(next, $"OBF: 添加 {added} 个 UI 控件绑定");
-            _resultLabel.Text = skipped.Count == 0
-                ? $"已添加 {added} 个控件绑定。"
-                : $"已添加 {added} 个控件绑定；跳过 {skipped.Count} 项：{string.Join("；", skipped)}";
-        }
-        else
-        {
-            _resultLabel.Text = skipped.Count > 0
-                ? $"未添加任何控件：{string.Join("；", skipped)}"
-                : "请在 SceneTree 中选择受支持的控件（Label、LineEdit、HSlider、VSlider、RichTextLabel、TextEdit、CheckBox、CheckButton、Button）。";
-        }
+    private void ShowPreview(GodotDesignerConfig draft)
+    {
+        _preview = true;
+        _config = draft;
+        RunDesigner(draft, write: false);
+        RefreshUi();
+    }
+
+    private void OnApplyPreviewPressed()
+    {
+        if (!_preview) return;
+        CommitConfig(ReadContextFields(), "OBF: 应用 UI 绑定预览", applyPreview: true);
+        if (!_preview) _resultLabel.Text = "已结束预览。请保存场景以保留修改。";
+    }
+
+    private void OnCancelPreviewPressed()
+    {
+        if (!_preview) return;
+        _selectedIndex = -1;
+        LoadConfigFromWindowRoot();
+        RefreshDiagnostics();
+        RefreshUi();
+        _resultLabel.Text = "已取消预览。";
     }
 
     private void OnRefreshPressed()
@@ -696,7 +709,7 @@ public partial class ObfUiDesignerDock : EditorDock
     private GodotDesignerGenerationResult RunDesigner(GodotDesignerConfig config, bool write)
     {
         var result = GodotDesignerWorkspace.Run(ProjectSettings.GlobalizePath("res://"), config,
-            _sceneFilePath, CollectSceneNodeSnapshot(), write);
+            _sceneFilePath, CollectSceneNodeSnapshot(config), write);
         _diagnostics = new List<GodotDesignerDiagnostic>(result.Diagnostics);
         _viewMembers = result.Members;
         _indexedView = config.Namespace + "." + config.ViewName;
@@ -716,6 +729,7 @@ public partial class ObfUiDesignerDock : EditorDock
 
     private void OnGeneratePressed()
     {
+        if (_preview) return;
         if (_windowRoot == null || !GodotObject.IsInstanceValid(_windowRoot))
         {
             _resultLabel.Text = "请先打开场景并选择窗口根节点。";
@@ -813,7 +827,7 @@ public partial class ObfUiDesignerDock : EditorDock
 
     private void OnEventCommandItemSelected(long index)
     {
-        if (index < 0)
+        if (index < 0 || _eventCommandList.GetItemMetadata((int)index).VariantType != Variant.Type.Int)
             return;
         var bindingIndex = (int)_eventCommandList.GetItemMetadata((int)index).AsInt64();
         if (bindingIndex >= 0 && bindingIndex < _config.Bindings.Count)
@@ -831,6 +845,10 @@ public partial class ObfUiDesignerDock : EditorDock
         var target = _diagnostics[(int)index].Target;
         if (string.IsNullOrEmpty(target))
             return;
+        _selectedIndex = _config.Bindings.FindIndex(b => b.NodePath == target);
+        if (_selectedIndex < 0) return;
+        _tabs.CurrentTab = 0;
+        RefreshUi();
         var node = _windowRoot.GetNodeOrNull(target);
         if (node != null && _selection != null)
         {
@@ -876,7 +894,9 @@ public partial class ObfUiDesignerDock : EditorDock
         var entry = next.Bindings[_selectedIndex];
         entry.NodePath = _windowRoot.GetPathTo(node).ToString();
         entry.ControlType = controlType;
-        if (GodotDesignerControlCatalog.TryGet(controlType, out var spec))
+        if (controlType == "AUIComponent" || entry.Kind == GodotDesignerBindingKind.Component)
+            next.Bindings[_selectedIndex] = GodotDesignerControlCatalog.CreateDefaultEntry(entry.NodePath, node.Name.ToString(), controlType);
+        else if (GodotDesignerControlCatalog.TryGet(controlType, out var spec))
         {
             if (spec.SupportsCommand && !spec.SupportsData)
                 entry.Kind = GodotDesignerBindingKind.Command;
@@ -943,17 +963,38 @@ public partial class ObfUiDesignerDock : EditorDock
         CommitConfig(next, "OBF: 删除 UI 控件绑定");
     }
 
-    private void CommitConfig(GodotDesignerConfig next, string actionName, bool persistDefaults = false)
+    private void CommitConfig(GodotDesignerConfig next, string actionName, bool persistDefaults = false, bool applyPreview = false)
     {
         if (_windowRoot == null || !GodotObject.IsInstanceValid(_windowRoot))
             return;
 
+        if (!persistDefaults && !applyPreview &&
+            GodotDesignerMetadataCodec.Serialize(next) == GodotDesignerMetadataCodec.Serialize(_config))
+            return;
+        if (_preview && !applyPreview)
+        {
+            ShowPreview(next);
+            return;
+        }
+        if (!RunDesigner(next, write: false).Success)
+        {
+            _preview = true;
+            _config = next;
+            RefreshUi();
+            _resultLabel.Text = "配置存在冲突，未写入。请修复后应用或取消预览。";
+            return;
+        }
+        _preview = false;
         var before = _windowRoot.HasMeta(GodotDesignerMetadataCodec.MetadataKey)
             ? _windowRoot.GetMeta(GodotDesignerMetadataCodec.MetadataKey).AsString()
             : string.Empty;
         var after = GodotDesignerMetadataCodec.Serialize(next);
-        if (after == before || (!persistDefaults && before.Length == 0 && after == GodotDesignerMetadataCodec.Serialize(_config)))
+        if (after == before || (applyPreview && before.Length == 0 && next.Bindings.Count == 0))
+        {
+            LoadConfigFromWindowRoot();
+            RefreshUi();
             return;
+        }
 
         var undo = _plugin?.GetUndoRedo();
         if (undo != null)
@@ -992,12 +1033,12 @@ public partial class ObfUiDesignerDock : EditorDock
         EditorInterface.Singleton.MarkSceneAsUnsaved();
     }
 
-    private Dictionary<string, GodotDesignerSceneNodeInfo> CollectSceneNodeSnapshot()
+    private Dictionary<string, GodotDesignerSceneNodeInfo> CollectSceneNodeSnapshot(GodotDesignerConfig config)
     {
         var map = new Dictionary<string, GodotDesignerSceneNodeInfo>(StringComparer.Ordinal);
         if (_windowRoot == null || !GodotObject.IsInstanceValid(_windowRoot))
             return map;
-        foreach (var binding in _config.Bindings)
+        foreach (var binding in config.Bindings)
         {
             var path = binding.NodePath.Trim();
             if (path.Length == 0 || map.ContainsKey(path))
@@ -1017,7 +1058,7 @@ public partial class ObfUiDesignerDock : EditorDock
             _diagnostics = new List<GodotDesignerDiagnostic>();
             return;
         }
-        _diagnostics = GodotDesignerValidator.Validate(_config, CollectSceneNodeSnapshot());
+        _diagnostics = GodotDesignerValidator.Validate(_config, CollectSceneNodeSnapshot(_config));
     }
 
     private void RefreshUi()
@@ -1061,11 +1102,15 @@ public partial class ObfUiDesignerDock : EditorDock
             _namespaceEdit.Editable = hasWindow;
             _contractNameEdit.Editable = hasWindow;
             _architectureEdit.Editable = hasWindow;
-            _levelOption.Disabled = !hasWindow;
+            _component.ButtonPressed = _config.IsComponent;
+            _component.Disabled = !hasWindow;
+            _levelOption.Disabled = !hasWindow || _config.IsComponent;
+            _applyPreview.Visible = _cancelPreview.Visible = _preview;
+            _removeBindingButton.Text = _preview ? "从预览中移除" : "删除当前绑定";
             _scriptDirEdit.Editable = hasWindow;
-            _saveConfigButton.Disabled = !hasWindow;
+            _saveConfigButton.Disabled = !hasWindow || _preview;
             _validateButton.Disabled = !hasWindow;
-            _generateButton.Disabled = !hasWindow;
+            _generateButton.Disabled = !hasWindow || _preview;
             _addSelectedButton.Disabled = !hasWindow;
             _refreshButton.Disabled = _sceneRoot == null;
 
@@ -1085,6 +1130,8 @@ public partial class ObfUiDesignerDock : EditorDock
     {
         _bindingTree.Clear();
         var root = _bindingTree.CreateItem();
+        var counts = _config.Bindings.GroupBy(GodotDesignerBatch.ReferenceKey)
+            .ToDictionary(g => g.Key, g => g.Count());
         var diagByTarget = _diagnostics
             .Where(d => !string.IsNullOrEmpty(d.Target))
             .GroupBy(d => d.Target, StringComparer.Ordinal)
@@ -1097,14 +1144,22 @@ public partial class ObfUiDesignerDock : EditorDock
             item.SetMetadata(0, i);
             item.SetText(0, entry.NodePath);
             item.SetText(1, entry.ControlType);
-            item.SetText(2, entry.MemberName);
+            var child = entry.Kind == GodotDesignerBindingKind.Component;
+            var references = counts[GodotDesignerBatch.ReferenceKey(entry)];
+            var member = child ? entry.FieldName : entry.MemberName;
+            item.SetText(2, $"{member} ×{references}");
             item.SetText(3, entry.Kind == GodotDesignerBindingKind.Command ? "(cmd)" : entry.DataType);
             item.SetText(4, entry.Kind == GodotDesignerBindingKind.Command ? "Event" : entry.Mode.ToString());
             item.SetTooltipText(0, entry.NodePath);
             item.SetTooltipText(1, entry.ControlType);
-            item.SetTooltipText(2, entry.MemberName);
-            item.SetTooltipText(3, entry.Kind == GodotDesignerBindingKind.Command ? "Command" : entry.DataType);
-            item.SetTooltipText(4, entry.Kind == GodotDesignerBindingKind.Command ? "Event" : entry.Mode.ToString());
+            item.SetTooltipText(2, $"{member} 在当前配置中引用 {references} 次");
+            if (child)
+            {
+                item.SetText(3, "子组件");
+                item.SetText(4, "引用");
+            }
+            item.SetTooltipText(3, item.GetText(3));
+            item.SetTooltipText(4, item.GetText(4));
 
             var status = "OK";
             var color = GetEditorColor("success_color", new Color(0.45f, 0.85f, 0.45f));
@@ -1128,7 +1183,7 @@ public partial class ObfUiDesignerDock : EditorDock
                 item.Select(0);
         }
 
-        _countLabel.Text = $"已绑定控件: {_config.Bindings.Count}";
+        _countLabel.Text = (_preview ? "预览（未写入）" : "已绑定控件") + $"：{_config.Bindings.Count}";
     }
 
     private void RefreshEntryEditor()
@@ -1154,7 +1209,10 @@ public partial class ObfUiDesignerDock : EditorDock
         var hasSpec = GodotDesignerControlCatalog.TryGet(entry.ControlType, out var spec);
         _entryKindOption.SetItemDisabled(0, hasSpec && !spec.SupportsData);
         _entryKindOption.SetItemDisabled(1, hasSpec && !spec.SupportsCommand);
-        _entryKindOption.Select(entry.Kind == GodotDesignerBindingKind.Command ? 1 : 0);
+        var child = entry.Kind == GodotDesignerBindingKind.Component;
+        _entryKindOption.SetItemDisabled(2, !child);
+        _entryKindOption.Select((int)entry.Kind);
+        _entryMemberEdit.Editable = !child;
 
         _existingMemberOption.Clear();
         if (_indexedView != _config.Namespace + "." + _config.ViewName) _viewMembers.Clear();
@@ -1169,7 +1227,7 @@ public partial class ObfUiDesignerDock : EditorDock
             .Select(b => b.MemberName.Trim()).Concat(candidates).Distinct(StringComparer.Ordinal)
             .OrderBy(n => n, StringComparer.Ordinal))
             _existingMemberOption.AddItem(name);
-        _existingMemberOption.Disabled = _existingMemberOption.ItemCount <= 1;
+        _existingMemberOption.Disabled = child || _existingMemberOption.ItemCount <= 1;
 
         var isData = entry.Kind == GodotDesignerBindingKind.Data;
         var typeIndex = Array.IndexOf(DataTypes, entry.DataType);
@@ -1193,13 +1251,13 @@ public partial class ObfUiDesignerDock : EditorDock
         for (var i = 0; i < _config.Bindings.Count; i++)
         {
             var entry = _config.Bindings[i];
-            if (entry.Kind != GodotDesignerBindingKind.Command)
-                continue;
-            var idx = _eventCommandList.AddItem($"{entry.NodePath} ({entry.ControlType}) → {entry.MemberName}");
+            if (entry.Kind == GodotDesignerBindingKind.Data) continue;
+            var target = entry.Kind == GodotDesignerBindingKind.Component ? entry.FieldName : entry.MemberName;
+            var idx = _eventCommandList.AddItem($"{entry.NodePath} ({entry.ControlType}) → {target}");
             _eventCommandList.SetItemMetadata(idx, i);
         }
         if (_eventCommandList.ItemCount == 0)
-            _eventCommandList.AddItem("（当前无 Button 命令绑定）");
+            _eventCommandList.AddItem("（当前无命令或子组件引用）");
     }
 
     private void RefreshDiagnosticsUi()
@@ -1256,7 +1314,7 @@ public partial class ObfUiDesignerDock : EditorDock
             canAttach = ResourceLoader.Exists(resPath) &&
                         !string.Equals(currentScript?.ResourcePath, resPath, StringComparison.OrdinalIgnoreCase);
         }
-        _attachScriptButton.Disabled = !canAttach;
+        _attachScriptButton.Disabled = !canAttach || _preview;
     }
 
     private List<Node> TryExtractDroppedNodes(Variant data)
@@ -1284,6 +1342,9 @@ public partial class ObfUiDesignerDock : EditorDock
 
     private static string? ResolveSupportedControlType(Node node) => node switch
     {
+        Control when node.HasMeta(GodotDesignerMetadataCodec.MetadataKey) &&
+            GodotDesignerMetadataCodec.TryDeserialize(node.GetMeta(GodotDesignerMetadataCodec.MetadataKey).AsString(),
+                out var config, out _) && config.IsComponent => "AUIComponent",
         HSlider => "HSlider",
         VSlider => "VSlider",
         RichTextLabel => "RichTextLabel",
