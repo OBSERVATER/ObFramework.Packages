@@ -12,7 +12,9 @@ using ObFramework.Editor.Core;
 public partial class ObfGodotEditor : EditorPlugin, ISerializationListener
 {
     private const string Menu = "OBF: Generate UI";
+    private const string DesignerMenu = "OBF: UI Designer";
     private const string TablePath = "res://obf-ui.json";
+    private ObfUiDesignerDock? _designerDock;
     private static readonly Dictionary<string, string> Controls = new(StringComparer.Ordinal)
     {
         ["RichTextLabel"] = "RichTextLabel", ["TextEdit"] = "TextEdit",
@@ -24,6 +26,8 @@ public partial class ObfGodotEditor : EditorPlugin, ISerializationListener
     public override void _EnterTree()
     {
         AddToolMenuItem(Menu, Callable.From(Generate));
+        AddToolMenuItem(DesignerMenu, Callable.From(OpenDesigner));
+        AttachDesignerDock();
 #if !OBF_NO_EDITOR_STATUS
         StartStatus();
 #endif
@@ -34,7 +38,39 @@ public partial class ObfGodotEditor : EditorPlugin, ISerializationListener
 #if !OBF_NO_EDITOR_STATUS
         StopStatus();
 #endif
+        DetachDesignerDock();
+        RemoveToolMenuItem(DesignerMenu);
         RemoveToolMenuItem(Menu);
+    }
+
+    private void AttachDesignerDock()
+    {
+        if (_designerDock != null && GodotObject.IsInstanceValid(_designerDock))
+        {
+            _designerDock.AttachPlugin(this);
+            return;
+        }
+        _designerDock = new ObfUiDesignerDock();
+        AddDock(_designerDock);
+        _designerDock.AttachPlugin(this);
+    }
+
+    private void DetachDesignerDock()
+    {
+        var dock = _designerDock;
+        _designerDock = null;
+        if (dock == null || !GodotObject.IsInstanceValid(dock))
+            return;
+        dock.DetachPlugin();
+        RemoveDock(dock);
+        dock.QueueFree();
+    }
+
+    private void OpenDesigner()
+    {
+        AttachDesignerDock();
+        _designerDock?.Open();
+        _designerDock?.MakeVisible();
     }
 
 #if !OBF_NO_EDITOR_STATUS
@@ -69,6 +105,7 @@ public partial class ObfGodotEditor : EditorPlugin, ISerializationListener
 
     public void OnBeforeSerialize()
     {
+        DetachDesignerDock();
 #if !OBF_NO_EDITOR_STATUS
         _state = "reloading";
         StopStatus();
@@ -77,6 +114,7 @@ public partial class ObfGodotEditor : EditorPlugin, ISerializationListener
 
     public void OnAfterDeserialize()
     {
+        if (IsInsideTree()) AttachDesignerDock();
 #if !OBF_NO_EDITOR_STATUS
         if (IsInsideTree()) StartStatus();
 #endif

@@ -64,6 +64,13 @@ $godotFiles.Add('addons/obf/ObfEditorStatus.cs', $status)
 foreach ($name in 'addons/obf/plugin.cfg','addons/obf/ObfGodotEditor.cs','obf-ui.example.json') {
     $godotFiles.Add($name, "$godot/$name")
 }
+$godotDesigner = Join-Path $godot 'addons/obf/Designer'
+if (Test-Path -LiteralPath $godotDesigner) {
+    foreach ($file in Get-ChildItem -LiteralPath $godotDesigner -File -Filter '*.cs' -Recurse) {
+        $relative = $file.FullName.Substring($godot.Length+1).Replace('\','/')
+        $godotFiles.Add($relative, $file.FullName)
+    }
+}
 
 if (![IO.File]::ReadAllText($status).Contains('CommunicationServer')) {
     throw 'Missing editor status transport.'
@@ -72,8 +79,11 @@ foreach ($name in 'ObfUnityStatus','ObfUiMenus','ObfUiBindingTableWindow','ObfUi
     if (!$unityFiles.ContainsKey("$upm/Editor/$name.cs")) { throw "Missing Unity editor tool $name" }
 }
 $plugin = [IO.File]::ReadAllText($godotFiles['addons/obf/ObfGodotEditor.cs'])
-foreach ($api in 'ISerializationListener','IsPlayingScene()','EditorStatusHost','ObFramework.Plugins.UI.UIViewRegistry') {
+foreach ($api in 'ISerializationListener','IsPlayingScene()','EditorStatusHost','ObFramework.Plugins.UI.UIViewRegistry','ObfUiDesignerDock') {
     if (!$plugin.Contains($api)) { throw "Godot editor is missing $api" }
+}
+foreach ($name in 'GodotDesignerModels.cs','GodotDesignerMetadataCodec.cs','GodotDesignerValidator.cs','GodotDesignerCodeGenerator.cs','ObfUiDesignerDock.cs') {
+    if (!$godotFiles.ContainsKey("addons/obf/Designer/$name")) { throw "Missing Godot designer file $name" }
 }
 $assembly = Get-Content -Raw -LiteralPath "$unity/Editor/ObFramework.Adapter.Unity.Editor.asmdef" | ConvertFrom-Json
 if ($assembly.includePlatforms.Count -ne 1 -or $assembly.includePlatforms[0] -cne 'Editor') {
