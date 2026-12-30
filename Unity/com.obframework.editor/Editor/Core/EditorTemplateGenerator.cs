@@ -74,6 +74,8 @@ namespace ObFramework.Editor.Core
         private static PreparedGeneration Prepare(EditorGenerationRequest request, ICollection<EditorDiagnostic> diagnostics)
         {
             var prepared = new PreparedGeneration();
+            if (request.SourceReadError != null)
+                diagnostics.Add(Error(EditorDiagnosticCodes.ExistingSourceNotEditable, request.SourceReadError, request.ViewName));
 
             var viewName = (request.ViewName ?? string.Empty).Trim();
             if (viewName.Length == 0)
@@ -322,7 +324,7 @@ namespace ObFramework.Editor.Core
                     state = new ViewStateMember
                     {
                         PropertyName = propertyName,
-                        FieldName = "_" + EditorNaming.ToCamelCase(propertyName),
+                        FieldName = "_" + char.ToLowerInvariant(propertyName[0]) + propertyName.Substring(1),
                         StateType = stateType,
                         Initializer = stateType == "string" ? "string.Empty" : null,
                         Kind = row.Kind,
@@ -339,6 +341,7 @@ namespace ObFramework.Editor.Core
                     continue;
                 }
 
+                state.TwoWay |= row.EffectiveMode == UIBindMode.TwoWay;
                 prepared.Fields.Add(new WindowFieldMember
                 {
                     FieldName = fieldName,

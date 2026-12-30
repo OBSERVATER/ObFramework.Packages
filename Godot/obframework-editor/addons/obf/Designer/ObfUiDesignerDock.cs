@@ -4,7 +4,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text;
 using Godot;
 using ObFramework.Editor.Core;
 using ObFramework.GodotEditor.Designer;
@@ -28,6 +27,8 @@ public partial class ObfUiDesignerDock : EditorDock
     private GodotDesignerConfig _config = new();
     private List<GodotDesignerDiagnostic> _diagnostics = new();
     private int _selectedIndex = -1;
+    private Dictionary<string, ViewDeclarations.Member> _viewMembers = new();
+    private string _indexedView = string.Empty;
 
     // Top controls
     private Label _scenePathLabel = null!;
@@ -686,15 +687,25 @@ public partial class ObfUiDesignerDock : EditorDock
         else
         {
             _sceneFilePath = _sceneRoot?.SceneFilePath ?? string.Empty;
-            RefreshDiagnostics();
+            RunDesigner(ReadContextFields(), write: false);
             RefreshUi();
             _resultLabel.Text = "已刷新场景节点与校验状态。";
         }
     }
 
+    private GodotDesignerGenerationResult RunDesigner(GodotDesignerConfig config, bool write)
+    {
+        var result = GodotDesignerWorkspace.Run(ProjectSettings.GlobalizePath("res://"), config,
+            _sceneFilePath, CollectSceneNodeSnapshot(), write);
+        _diagnostics = new List<GodotDesignerDiagnostic>(result.Diagnostics);
+        _viewMembers = result.Members;
+        _indexedView = config.Namespace + "." + config.ViewName;
+        return result;
+    }
+
     private void OnValidatePressed()
     {
-        RefreshDiagnostics();
+        RunDesigner(ReadContextFields(), write: false);
         RefreshUi();
         var errors = _diagnostics.Count(d => d.IsError);
         var warnings = _diagnostics.Count(d => d.Severity == GodotDesignerSeverity.Warning);
@@ -716,34 +727,8 @@ public partial class ObfUiDesignerDock : EditorDock
             return;
         }
 
-        // Flush any uncommitted text in the top fields into metadata first.
-        OnContextFieldChanged(string.Empty);
-
-        var projectRoot = ProjectSettings.GlobalizePath("res://");
-        if (!UISetupPaths.TryNormalizeModuleRelative(_config.ScriptDirectory, "脚本输出目录", out var scriptDir, out var dirError))
-        {
-            _resultLabel.Text = $"生成失败：{dirError}";
-            return;
-        }
-
-        var viewName = _config.ViewName.Trim();
-        var windowName = _config.WindowName.Trim();
-        var contractName = string.IsNullOrWhiteSpace(_config.ContractName)
-            ? EditorNaming.DefaultContractName(viewName)
-            : _config.ContractName!.Trim();
-
-        var existing = new GodotDesignerExistingSources
-        {
-            ViewManualSource = ReadIfExists(Path.Combine(projectRoot, scriptDir, viewName + ".cs")),
-            ViewGeneratedSource = ReadIfExists(Path.Combine(projectRoot, scriptDir, viewName + ".g.cs")),
-            WindowManualSource = ReadIfExists(Path.Combine(projectRoot, scriptDir, windowName + ".cs")),
-            WindowGeneratedSource = ReadIfExists(Path.Combine(projectRoot, scriptDir, windowName + ".g.cs")),
-            ContractManualSource = ReadIfExists(Path.Combine(projectRoot, scriptDir, contractName + ".cs")),
-        };
-
-        var sceneNodes = CollectSceneNodeSnapshot();
-        var result = GodotDesignerCodeGenerator.Generate(_config, _sceneFilePath, existing, sceneNodes);
-        _diagnostics = new List<GodotDesignerDiagnostic>(result.Diagnostics);
+        var config = ReadContextFields();
+        var result = RunDesigner(config, write: true);
         RefreshUi();
 
         if (!result.Success)
@@ -752,30 +737,13 @@ public partial class ObfUiDesignerDock : EditorDock
             return;
         }
 
-        var written = new List<string>();
-        var kept = new List<string>();
-        try
-        {
-            foreach (var file in result.Files)
-            {
-                var fullPath = Path.Combine(projectRoot, file.RelativePath.Replace('/', Path.DirectorySeparatorChar));
-                if (!file.IsModified)
-                {
-                    kept.Add(Path.GetFileName(file.RelativePath));
-                    continue;
-                }
-                Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
-                File.WriteAllText(fullPath, file.Content, new UTF8Encoding(false));
-                written.Add(file.RelativePath);
-            }
-        }
-        catch (Exception ex)
-        {
-            _resultLabel.Text = $"写入文件失败：{ex.Message}";
-            GD.PushError($"OBF UI Designer write failed: {ex}");
-            return;
-        }
-
+        CommitConfig(config, "OBF: 更新 UI Designer 上下文配置");
+        _diagnostics = new List<GodotDesignerDiagnostic>(result.Diagnostics);
+        RefreshUi();
+        UISetupPaths.TryNormalizeModuleRelative(config.ScriptDirectory, "脚本输出目录", out var scriptDir, out _);
+        var windowName = config.WindowName;
+        var written = result.Files.Where(f => f.IsModified).Select(f => f.RelativePath).ToList();
+        var kept = result.Files.Count - written.Count;
         if (written.Count > 0)
             EditorInterface.Singleton.GetResourceFilesystem().Scan();
 
@@ -785,8 +753,8 @@ public partial class ObfUiDesignerDock : EditorDock
             : string.Empty;
 
         _resultLabel.Text = written.Count > 0
-            ? $"生成完成：写入 {written.Count} 个文件（{string.Join(", ", written.Select(Path.GetFileName))}），保留未改 {kept.Count} 个。{scriptHint}"
-            : $"无变更：{kept.Count} 个文件均已是最新（手写文件已受保护）。{scriptHint}";
+            ? $"生成完成：写入 {written.Count} 个文件（{string.Join(", ", written.Select(Path.GetFileName))}），保留未改 {kept} 个。{scriptHint}"
+            : $"无变更：{kept} 个文件均已是最新（手写文件已受保护）。{scriptHint}";
         UpdateWindowActionStates();
     }
 
@@ -937,12 +905,14 @@ public partial class ObfUiDesignerDock : EditorDock
         var next = GodotDesignerMetadataCodec.Clone(_config);
         var entry = next.Bindings[_selectedIndex];
         entry.MemberName = member;
-        // Inherit the existing property's data type for immediate consistency.
-        var matching = next.Bindings.FirstOrDefault(b =>
-            b.Kind == GodotDesignerBindingKind.Data && string.Equals(b.MemberName, member, StringComparison.Ordinal));
-        if (matching != null && entry.Kind == GodotDesignerBindingKind.Data)
-            entry.DataType = matching.DataType;
-        CommitConfig(next, "OBF: 复用已有 View 属性");
+        if (entry.Kind == GodotDesignerBindingKind.Data)
+        {
+            if (_viewMembers.TryGetValue(member, out var declaration))
+                entry.DataType = declaration.Type;
+            else
+                entry.DataType = _config.Bindings.First(b => b.Kind == entry.Kind && b.MemberName.Trim() == member).DataType;
+        }
+        CommitConfig(next, "OBF: 复用已有 View 成员");
     }
 
     private void CommitSelectedEntryEdit(string actionName)
@@ -1187,19 +1157,19 @@ public partial class ObfUiDesignerDock : EditorDock
         _entryKindOption.Select(entry.Kind == GodotDesignerBindingKind.Command ? 1 : 0);
 
         _existingMemberOption.Clear();
-        _existingMemberOption.AddItem("(复用已有属性)");
-        if (entry.Kind == GodotDesignerBindingKind.Data)
-        {
-            foreach (var name in _config.Bindings
-                .Where(b => b.Kind == GodotDesignerBindingKind.Data && !string.IsNullOrWhiteSpace(b.MemberName))
-                .Select(b => b.MemberName.Trim())
-                .Distinct(StringComparer.Ordinal)
-                .OrderBy(n => n, StringComparer.Ordinal))
-            {
-                _existingMemberOption.AddItem(name);
-            }
-        }
-        _existingMemberOption.Disabled = _existingMemberOption.ItemCount <= 1 || entry.Kind != GodotDesignerBindingKind.Data;
+        if (_indexedView != _config.Namespace + "." + _config.ViewName) _viewMembers.Clear();
+        _existingMemberOption.AddItem("(校验或刷新后复用已有成员)");
+        var candidates = _viewMembers.Where(pair => entry.Kind == GodotDesignerBindingKind.Command
+            ? pair.Value.Command
+            : !pair.Value.Command && GodotDesignerControlCatalog.IsSupportedDataType(pair.Value.Type)
+                && (entry.Mode != GodotDesignerBindMode.TwoWay || pair.Value.Writable))
+            .Select(pair => pair.Key);
+        foreach (var name in _config.Bindings
+            .Where(b => b.Kind == entry.Kind && !string.IsNullOrWhiteSpace(b.MemberName))
+            .Select(b => b.MemberName.Trim()).Concat(candidates).Distinct(StringComparer.Ordinal)
+            .OrderBy(n => n, StringComparer.Ordinal))
+            _existingMemberOption.AddItem(name);
+        _existingMemberOption.Disabled = _existingMemberOption.ItemCount <= 1;
 
         var isData = entry.Kind == GodotDesignerBindingKind.Data;
         var typeIndex = Array.IndexOf(DataTypes, entry.DataType);
@@ -1334,7 +1304,5 @@ public partial class ObfUiDesignerDock : EditorDock
             : fallback;
     }
 
-    private static string? ReadIfExists(string path) =>
-        File.Exists(path) ? File.ReadAllText(path) : null;
 }
 #endif

@@ -228,11 +228,20 @@ namespace ObFramework.Adapter.Unity.EditorTools
                 WindowOutputPath = paths.WindowPath,
                 ContractOutputPath = paths.ContractPath,
                 PrefabPath = string.IsNullOrEmpty(state.prefabPath) ? null : state.prefabPath,
-                ExistingViewSource = ReadExistingFile(paths.ViewPath),
-                ExistingWindowSource = ReadExistingFile(paths.WindowPath),
-                ExistingContractSource = ReadExistingFile(paths.ContractPath),
                 Rows = ObfUiBindingTable.ToCoreRows(state),
             };
+            try
+            {
+                request.ExistingViewSource = ReadExistingFile(paths.ViewPath);
+                request.ExistingWindowSource = ReadExistingFile(paths.WindowPath);
+                request.ExistingContractSource = ReadExistingFile(paths.ContractPath);
+                request.AdditionalViewSources = ViewDeclarations.OtherSources(Application.dataPath,
+                    new[] { ObfUiSetup.ToAbsolutePath(paths.ViewPath) }, viewName).ToArray();
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException || error is ArgumentException)
+            {
+                request.SourceReadError = "Unable to verify existing scripts. " + error.Message;
+            }
             return request;
         }
 
@@ -520,14 +529,7 @@ namespace ObFramework.Adapter.Unity.EditorTools
             var absolute = ObfUiSetup.ToAbsolutePath(projectRelativePath);
             if (!File.Exists(absolute))
                 return null;
-            try
-            {
-                return File.ReadAllText(absolute);
-            }
-            catch (Exception)
-            {
-                return null;
-            }
+            return File.ReadAllText(absolute);
         }
 
         private static string Combine(string directory, string fileName)

@@ -1,5 +1,7 @@
 #nullable enable
+using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 
 namespace ObFramework.Editor.Core
@@ -12,6 +14,7 @@ namespace ObFramework.Editor.Core
         public string StateType = string.Empty;
         public string? Initializer;
         public UIComponentKind Kind;
+        public bool TwoWay;
     }
 
     /// <summary>One generated <c>[RelayCommand]</c> View method derived from a button binding row.</summary>
@@ -38,40 +41,56 @@ namespace ObFramework.Editor.Core
             IReadOnlyList<ViewCommandMember> commands,
             ICollection<EditorDiagnostic> diagnostics)
         {
-            if (string.IsNullOrWhiteSpace(request.ExistingViewSource))
+            var index = new ViewDeclarations(@namespace, viewName);
+            foreach (var source in request.AdditionalViewSources) index.Add(source);
+            var existing = request.ExistingViewSource;
+            if (existing != null && !index.Add(existing) || index.Error != null)
             {
-                var content = BuildTemplate(viewName, @namespace, states, commands, request.EmitLifecycleHooks);
-                return new GeneratedFile(viewPath, GeneratedFileKind.View, content, isModified: true);
-            }
-
-            var existing = request.ExistingViewSource!;
-            if (!SourceTextMerger.TryFindClassBody(existing, viewName, out var bodyStart, out var bodyEnd, out var error))
-            {
-                diagnostics.Add(new EditorDiagnostic(
-                    EditorDiagnosticSeverity.Error,
+                diagnostics.Add(new EditorDiagnostic(EditorDiagnosticSeverity.Error,
                     EditorDiagnosticCodes.ExistingSourceNotEditable,
-                    "The existing View source could not be updated: " + error,
-                    viewPath));
+                    index.Error ?? $"Expected partial class '{viewName}' in namespace '{@namespace}'.", viewPath));
                 return null;
             }
 
-            var declared = SourceTextMerger.CollectMemberNames(existing);
+            var declared = index.Members.Keys;
+            var reserved = new HashSet<string>(declared, StringComparer.Ordinal) { viewName };
             var missingStates = new List<ViewStateMember>();
+            var missingCommands = new List<ViewCommandMember>();
+            void Conflict(string name, string expected) =>
+                diagnostics.Add(new EditorDiagnostic(EditorDiagnosticSeverity.Error, EditorDiagnosticCodes.DuplicateBinding,
+                    $"Cannot bind '{viewName}.{name}'. Expected {expected}. Check existing partial declarations and generated names.", name));
+
             foreach (var state in states)
             {
-                if (declared.Contains(state.FieldName) || declared.Contains(state.PropertyName))
-                    continue;
-                missingStates.Add(state);
+                if (index.Members.TryGetValue(state.PropertyName, out var member))
+                {
+                    if (!member.Matches(state.StateType, state.TwoWay))
+                        Conflict(state.PropertyName, (state.TwoWay ? "writable " : "readable ") + state.StateType);
+                }
+                else if (!reserved.Add(state.PropertyName) || !reserved.Add(state.FieldName)
+                    || ViewDeclarations.PropertyName(state.FieldName) != state.PropertyName)
+                    Conflict(state.PropertyName, "a free observable property and backing field");
+                else missingStates.Add(state);
             }
-
-            var missingCommands = new List<ViewCommandMember>();
             foreach (var command in commands)
             {
-                if (declared.Contains(command.MethodName) || declared.Contains(command.CommandName))
-                    continue;
-                missingCommands.Add(command);
+                if (index.Members.TryGetValue(command.CommandName, out var member))
+                {
+                    if (!member.Matches(null, false)) Conflict(command.CommandName, "a parameterless UI command");
+                }
+                else if (!reserved.Add(command.MethodName) || !reserved.Add(command.CommandName))
+                    Conflict(command.CommandName, "a free method and command name");
+                else missingCommands.Add(command);
             }
 
+            if (existing == null)
+            {
+                var content = BuildTemplate(viewName, @namespace, missingStates, missingCommands,
+                    request.EmitLifecycleHooks && !declared.Contains("OnInit") && !declared.Contains("OnClose"));
+                return new GeneratedFile(viewPath, GeneratedFileKind.View, content, isModified: true);
+            }
+            var bodyStart = index.BodyStart;
+            var bodyEnd = index.BodyEnd;
             var hasLifecycle = !request.EmitLifecycleHooks ||
                                (declared.Contains("OnInit") && declared.Contains("OnClose"));
             if (missingStates.Count == 0 && missingCommands.Count == 0 && hasLifecycle)

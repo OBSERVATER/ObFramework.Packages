@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.IO;
 using ObFramework.Editor.Core;
 using ObFramework.GodotEditor.Designer;
 
@@ -188,5 +189,164 @@ Check(!conflict.Success && conflict.Files.Count == 0 && conflict.Diagnostics.Any
 // Invalid config emits zero files.
 var failed = GodotDesignerCodeGenerator.Generate(labelTwoWay, "res://UI/Player/PlayerWindow.tscn");
 Check(!failed.Success && failed.Files.Count == 0, "Invalid generation must return no files.");
+
+// The same business class can be split across independently named files and editor outputs.
+GodotDesignerGenerationResult WithPartial(string declaration)
+{
+    var sources = new GodotDesignerExistingSources
+    {
+        ViewManualSource = "namespace Game.UI { public partial class PlayerView : AUIView {} }",
+        AdditionalSources = new[] { "namespace Game.UI;\npublic partial class PlayerView {\n" + declaration + "\n}" },
+    };
+    return GodotDesignerCodeGenerator.Generate(config, "res://Player.tscn", sources, sceneNodes);
+}
+var shared = WithPartial("""
+    public PlayerView() : base() { string PlayerName = "local"; }
+    // public int PlayerName;
+    public class Other { public bool PlayerName; }
+    public string Ignored => "public bool PlayerName;";
+    [ObservableProperty] private global::System.String m__playerName = "original";
+    public readonly global::ObFramework.Core.BindableProperty<System.Single> Volume = new();
+    [RelayCommand] private System.Threading.Tasks.Task SubmitAsync(System.Threading.CancellationToken token) => Save(token);
+    """);
+Check(shared.Success && shared.Diagnostics.Any(d => d.Code == "OBFD204") &&
+    shared.Diagnostics.Count(d => d.Code == "OBFD203") >= 2, "Partial CDE members and writable bindables must be reused.");
+Check(!shared.Files.Single(f => f.Role == GodotGeneratedFileRole.ViewGenerated).Content.Contains("ObservableProperty"),
+    "Reusing an external partial should not duplicate its data.");
+Check(WithPartial("public string Other, PlayerName;").Diagnostics.Any(d => d.Code == "OBFD203"), "Multi-variable fields.");
+Check(WithPartial("public string PlayerName { get; set; } = string.Empty;").Success, "Writable manual property.");
+Check(WithPartial("public IBindableProperty<string> PlayerName { get; }").Success, "Read-only handle, writable value.");
+Check(WithPartial("public sealed class SubmitCommand : AUICommand { public SubmitCommand(PlayerView v) : base(v, \"Submit\") {} }").Success,
+    "Nested UI command with a View constructor.");
+foreach (var invalid in new[]
+{
+    "public string PlayerName { get; private set; }",
+    "public string PlayerName { private get; set; }",
+    "public string PlayerName { get; init; }",
+    "public string PlayerName => \"read-only\";",
+    "public int Another, PlayerName;",
+    "public static string PlayerName;",
+    "public readonly string PlayerName;",
+    "private string _playerName;",
+    "public IReadonlyBindableProperty<string> PlayerName { get; }",
+    "public BindableProperty<int> PlayerName { get; }",
+    "[ObservableProperty] private int m_playerName;",
+    "[Other.ObservableProperty] private string _playerName;",
+    "#if UNITY_EDITOR\npublic string PlayerName;\n#endif",
+    "[RelayCommand] private void Submit(string value) {}",
+    "private void Submit() {}",
+    "public int SubmitCommand;",
+    "public sealed class SubmitCommand : AUICommand { public SubmitCommand(int value) {} }",
+    "public sealed class SubmitCommand {}",
+    "public void OnSubmit() {}"
+})
+{
+    var rejected = WithPartial(invalid);
+    Check(!rejected.Success && rejected.Files.Count == 0, "Must reject " + invalid);
+}
+var changed = GodotDesignerMetadataCodec.Clone(config);
+changed.Bindings[2].MemberName = "Sound";
+var renamed = GodotDesignerCodeGenerator.Generate(changed, "res://UI/Player/PlayerWindow.tscn", existing);
+Check(!renamed.Success && renamed.Files.Count == 0 && renamed.Diagnostics.Any(d => d.Code == "OBFD209" && d.Target == "VBox/VolumeSlider"),
+    "Changing an existing field to an unknown target is a rename risk.");
+changed.Bindings[2].MemberName = "Volume";
+changed.Bindings[2].DataType = "double";
+var retyped = GodotDesignerCodeGenerator.Generate(changed, "res://UI/Player/PlayerWindow.tscn", existing);
+Check(!retyped.Success && retyped.Files.Count == 0 && retyped.Diagnostics.Any(d => d.Target == "VBox/VolumeSlider"),
+    "Never change an existing generated type.");
+existing.WindowGeneratedSource = windowGen.Content.Replace("partial void OnWindowReady();", "partial void OnWindowReady(); public int Custom;");
+Check(!GodotDesignerCodeGenerator.Generate(config, "res://Player.tscn", existing).Success, "Protect edited window output.");
+existing.WindowGeneratedSource = windowGen.Content;
+existing.ViewGeneratedSource = viewGen.Content + "// custom\n";
+Check(!GodotDesignerCodeGenerator.Generate(config, "res://Player.tscn", existing).Success, "Protect edited View output.");
+existing.ViewGeneratedSource = viewGen.Content;
+
+var readOnly = GodotDesignerMetadataCodec.Clone(config);
+readOnly.Bindings.RemoveAt(0);
+var readOnlySource = new GodotDesignerExistingSources
+{
+    ViewManualSource = "namespace Game.UI { public partial class PlayerView { public IReadonlyBindableProperty<string> PlayerName { get; } } }"
+};
+var reader = GodotDesignerCodeGenerator.Generate(readOnly, "res://Summary.tscn", readOnlySource);
+Check(reader.Success && reader.Diagnostics.Any(d => d.Code == "OBFD203"), "One-way binding to a read-only value.");
+var takeover = new GodotDesignerExistingSources
+{
+    ViewManualSource = viewManual.Content,
+    ViewGeneratedSource = viewGen.Content,
+    AdditionalSources = new[] { "namespace Game.UI { public partial class PlayerView { [RelayCommand] private void Submit() { } } }" }
+};
+Check(!GodotDesignerCodeGenerator.Generate(config, "res://Player.tscn", takeover).Success,
+    "Replacing a generated command cannot orphan the existing partial hook.");
+var otherNamespace = new GodotDesignerExistingSources
+{
+    AdditionalSources = new[] { "namespace Other { public partial class PlayerView { public int PlayerName; } }" }
+};
+var unrelated = GodotDesignerCodeGenerator.Generate(config, "res://Player.tscn", otherNamespace);
+Check(unrelated.Success && unrelated.Diagnostics.All(d => d.Code != "OBFD203"), "Do not bind an unrelated namesake.");
+
+// Generate with the actual Unity Prefab request, reuse its declarations in Godot, and reverse direction.
+var prefab = new EditorGenerationRequest
+{
+    ViewName = "PlayerView", WindowName = "PrefabWindow", Namespace = "Game.UI", EmitLifecycleHooks = false,
+    PrefabPath = "Assets/Player.prefab", OutputDirectory = "Assets/Shared", ArchitectureTypeFullName = "Game.GameArchitecture",
+    Rows = new List<BindingTableRow>
+    {
+        new() { ComponentName = "NameInput", Kind = UIComponentKind.InputField, ViewMemberName = "PlayerName" },
+        new() { ComponentName = "SubmitButton", Kind = UIComponentKind.Button, ViewMemberName = "SubmitCommand" },
+    }
+};
+var prefabFiles = EditorTemplateGenerator.Generate(prefab);
+Check(prefabFiles.Success, "Generate Unity View and Window.");
+var unityView = prefabFiles.Files.Single(f => f.Kind == GeneratedFileKind.View).Content;
+var godotFromUnity = GodotDesignerCodeGenerator.Generate(config, "res://Player.tscn",
+    new GodotDesignerExistingSources { ViewManualSource = unityView });
+Check(godotFromUnity.Success && godotFromUnity.Diagnostics.Any(d => d.Code == "OBFD203") &&
+    godotFromUnity.Diagnostics.Any(d => d.Code == "OBFD204"), "Godot reuses Unity-generated state and command.");
+prefab.ExistingViewSource = viewManual.Content;
+prefab.AdditionalViewSources = new[] { viewGen.Content };
+var unityFromGodot = EditorTemplateGenerator.Generate(prefab);
+Check(unityFromGodot.Success && !unityFromGodot.Files.Single(f => f.Kind == GeneratedFileKind.View).IsModified,
+    "Unity must reuse the actual Godot partial and preserve its method.");
+prefab.Rows[0].Kind = UIComponentKind.Toggle;
+var unityConflict = EditorTemplateGenerator.Generate(prefab);
+Check(!unityConflict.Success && unityConflict.Files.Count == 0, "Unity must reject incompatible shared members.");
+
+// Exercise real disk I/O including an error after the first file has been replaced.
+var project = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, "obf-shared-view-" + Guid.NewGuid().ToString("N")));
+try
+{
+    var root = project.FullName;
+    var scripts = Directory.CreateDirectory(Path.Combine(root, config.ScriptDirectory)).FullName;
+    var business = Path.Combine(root, "Business.cs");
+    var scene = Path.Combine(root, "Player.tscn");
+    File.WriteAllText(business, "namespace Game.UI { public partial class PlayerView { [ObservableProperty] private string _playerName; } }");
+    File.WriteAllText(scene, GodotDesignerMetadataCodec.Serialize(config));
+    var asset = File.ReadAllBytes(scene);
+    var diskView = Path.Combine(scripts, "PlayerView.cs");
+    var diskGen = Path.Combine(scripts, "PlayerView.g.cs");
+    var diskWindow = Path.Combine(scripts, "PlayerWindow.g.cs");
+    GodotDesignerGenerationResult Run(GodotDesignerConfig input) =>
+        GodotDesignerWorkspace.Run(root, input, "res://Player.tscn", null, write: true);
+    var created = Run(config);
+    Check(created.Success && created.Diagnostics.Any(d => d.Code == "OBFD203"), "Discover partial in another directory.");
+    var edited = File.ReadAllText(diskView).Replace("OnSubmit() { }", "OnSubmit() { PlayerName = \"saved\"; }");
+    Check(edited.Contains("saved"), "Generate an editable hook on first creation.");
+    File.WriteAllText(diskView, edited);
+    var rerun = Run(config);
+    Check(rerun.Success && rerun.Files.All(f => !f.IsModified), "No write after editing the method implementation.");
+    var oldOutput = File.ReadAllText(diskGen);
+    var oldWindow = File.ReadAllText(diskWindow);
+    Check(!Run(changed).Success && File.ReadAllText(diskWindow) == oldWindow, "Preflight failure protects the window.");
+    File.Delete(diskWindow);
+    Directory.CreateDirectory(diskWindow);
+    var extra = GodotDesignerMetadataCodec.Clone(config);
+    extra.Bindings.Add(GodotDesignerControlCatalog.CreateDefaultEntry("Caption", "Caption", "Label"));
+    Check(!Run(extra).Success && File.ReadAllText(diskGen) == oldOutput, "Rollback on write failure.");
+    Check(File.ReadAllBytes(scene).SequenceEqual(asset) && File.ReadAllText(diskView) == edited, "Preserve asset and business method.");
+}
+finally
+{
+    project.Delete(recursive: true);
+}
 
 Console.WriteLine("Editor.Core + Godot Designer smoke checks passed.");

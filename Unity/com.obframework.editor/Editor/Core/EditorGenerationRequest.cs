@@ -53,6 +53,10 @@ namespace ObFramework.Editor.Core
         /// <summary>Current View source read from disk, or <see langword="null"/> for first generation.</summary>
         public string? ExistingViewSource { get; set; }
 
+        /// <summary>Other partial declarations, including View.g.cs from the Godot Designer.</summary>
+        public IEnumerable<string> AdditionalViewSources { get; set; } = System.Array.Empty<string>();
+        internal string? SourceReadError { get; set; }
+
         /// <summary>Current window source read from disk, or <see langword="null"/> for first generation.</summary>
         public string? ExistingWindowSource { get; set; }
 

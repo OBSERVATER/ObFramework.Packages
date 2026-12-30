@@ -214,24 +214,8 @@ namespace ObFramework.GodotEditor.Designer
     {
         // Mirrors ObFramework.Generator.Integrated.CDE.CdeSourceRules.GetPropertyName so the
         // Designer never emits a backing field whose generated property name diverges from CDE.
-        public static string? GetPropertyName(string? fieldName)
-        {
-            var name = fieldName ?? string.Empty;
-            var index = 0;
-            while (index < name.Length && name[index] == '_')
-                index++;
-            name = name.Substring(index);
-            if (name.Length > 2 && name[0] == 'm' && name[1] == '_')
-                name = name.Substring(2);
-            index = 0;
-            while (index < name.Length && name[index] == '_')
-                index++;
-            name = name.Substring(index);
-            if (name.Length == 0)
-                return null;
-            name = char.ToUpperInvariant(name[0]) + name.Substring(1);
-            return EditorNaming.IsValidIdentifier(name) ? name : null;
-        }
+        public static string? GetPropertyName(string? fieldName) =>
+            ViewDeclarations.PropertyName(fieldName ?? string.Empty);
 
         public static bool TryBuildBackingFieldName(string propertyName, out string fieldName, out string? error)
         {
@@ -264,14 +248,7 @@ namespace ObFramework.GodotEditor.Designer
         {
             methodName = string.Empty;
             commandName = string.Empty;
-            if (!EditorNaming.TryResolveCommandNames(rawName, out var resolvedMethod, out var resolvedCommand))
-                return false;
-            // Reject Async suffix inside Ticket #15 minimal stub generation only if needed — keep simple sync stub naming.
-            if (resolvedMethod.EndsWith("Async", StringComparison.Ordinal) && resolvedMethod.Length > "Async".Length)
-                return false;
-            methodName = resolvedMethod;
-            commandName = resolvedCommand;
-            return true;
+            return EditorNaming.TryResolveCommandNames(rawName, out methodName, out commandName);
         }
     }
 }
