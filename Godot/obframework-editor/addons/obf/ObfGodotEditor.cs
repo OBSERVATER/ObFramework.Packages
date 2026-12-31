@@ -371,13 +371,11 @@ public partial class ObfGodotEditor : EditorPlugin, ISerializationListener
         private readonly object _gate = new object();
         private readonly Queue<PendingWork> _queue = new Queue<PendingWork>();
         private readonly GodotScenePort _scenePort;
-        private readonly Callable _drainCallable;
         private volatile bool _accepting = true;
 
         public ObfGodotUiBridge(Func<ObfUiDesignerDock?> getDock, Func<string> getProjectRoot)
         {
             _scenePort = new GodotScenePort(getDock, getProjectRoot);
-            _drainCallable = Callable.From(DrainQueue);
         }
 
         public Task<ObFramework.Editor.Status.EditorUiOperationResult> Enqueue(
@@ -397,8 +395,8 @@ public partial class ObfGodotEditor : EditorPlugin, ISerializationListener
                 _queue.Enqueue(new PendingWork(action, payloadJson, ct, tcs));
             }
 
-            try { _drainCallable.CallDeferred(); }
-            catch (ObjectDisposedException) { }
+            // Drain in _Process only. SaveScene opens a progress dialog, which Godot
+            // forbids while the deferred message queue is being flushed.
             return tcs.Task;
         }
 

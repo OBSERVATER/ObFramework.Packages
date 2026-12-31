@@ -89,13 +89,30 @@ namespace ObFramework.GodotEditor.Designer
         // "add" | "set" | "remove" | "batch"
         public string Op { get; set; } = string.Empty;
         public string? NodePath { get; set; }
+        public string? MatchTarget { get; set; }
         public string? ControlType { get; set; }
         public string? FieldName { get; set; }
         public GodotDesignerBindingKind? Kind { get; set; }
         public string? MemberName { get; set; }
         public string? DataType { get; set; }
         public GodotDesignerBindMode? Mode { get; set; }
+        public string? Target { get; set; }
         public string? Format { get; set; }
+        public bool? Invert { get; set; }
+        public GodotDesignerConstant? TrueValue { get; set; }
+        public GodotDesignerConstant? FalseValue { get; set; }
+        public List<GodotDesignerMapEntry>? Map { get; set; }
+        public GodotDesignerConstant? DefaultValue { get; set; }
+        public bool ClearTransforms { get; set; }
+        public string? Converter { get; set; }
+        public string? ConvertBack { get; set; }
+        public string? ConverterType { get; set; }
+        public bool? IsAsync { get; set; }
+        public string? CommandParameterType { get; set; }
+        public bool? AllowConcurrentExecutions { get; set; }
+        public bool? CancelOnClose { get; set; }
+        public string? CanExecute { get; set; }
+        public List<string>? CanExecuteDependsOn { get; set; }
         public List<string>? NodePaths { get; set; }
     }
 
@@ -246,16 +263,18 @@ namespace ObFramework.GodotEditor.Designer
                 })
                 .ToList();
 
-            var members = result.Members
-                .OrderBy(p => p.Key, StringComparer.Ordinal)
-                .Select(p => new
-                {
-                    name = p.Key,
-                    type = p.Value.Type,
-                    command = p.Value.Command,
-                    writable = p.Value.Writable,
-                    readable = p.Value.Readable,
-                })
+            var members = FormatMembers(result);
+            var canExecuteMethods = result.ViewMethods.Values
+                .SelectMany(list => list)
+                .Where(GodotDesignerControlCatalog.IsUsableCanExecuteMethod)
+                .OrderBy(m => m.Name, StringComparer.Ordinal)
+                .Select(m => new { name = m.Name, parameterTypes = m.ParameterTypes })
+                .ToList();
+            var localConverters = result.WindowMethods.Values
+                .SelectMany(list => list)
+                .Where(m => GodotDesignerControlCatalog.IsUsableConverterMethod(m, requireStatic: false))
+                .OrderBy(m => m.Name, StringComparer.Ordinal)
+                .Select(m => new { name = m.Name, returnType = m.ReturnType, parameterTypes = m.ParameterTypes, isOut = m.IsOut, isStatic = m.IsStatic })
                 .ToList();
 
             return Ok(new
@@ -267,6 +286,8 @@ namespace ObFramework.GodotEditor.Designer
                 config,
                 nodes,
                 members,
+                canExecuteMethods,
+                localConverters,
                 diagnostics = FormatDiagnostics(diagnostics),
             });
         }
@@ -291,9 +312,7 @@ namespace ObFramework.GodotEditor.Designer
                 errorCount,
                 warningCount,
                 diagnostics = FormatDiagnostics(result.Diagnostics),
-                members = result.Members.OrderBy(p => p.Key, StringComparer.Ordinal)
-                    .Select(p => new { name = p.Key, type = p.Value.Type, command = p.Value.Command, writable = p.Value.Writable })
-                    .ToList(),
+                members = FormatMembers(result),
                 files = result.Files.Select(f => new
                 {
                     relativePath = f.RelativePath,
@@ -545,63 +564,108 @@ namespace ObFramework.GodotEditor.Designer
                     if (nodePath.Length == 0 || nodePath.StartsWith("/", StringComparison.Ordinal))
                     {
                         errors.Add(new GodotDesignerDiagnostic(GodotDesignerSeverity.Error, "OBFD102",
-                            "节点路径不能为空，且必须是相对于 Window 根节点的路径。", nodePath));
-                        return false;
-                    }
-                    if (draft.Bindings.Any(b => string.Equals(b.NodePath, nodePath, StringComparison.Ordinal)))
-                    {
-                        errors.Add(new GodotDesignerDiagnostic(GodotDesignerSeverity.Error, "OBFD103",
-                            $"节点 '{nodePath}' 已存在绑定，请使用 set 更新。", nodePath));
+                            "节点路径不能为空，且必须是相对于 Window 根节点的路径。", nodePath, nodePath));
                         return false;
                     }
                     string controlType;
+                    var existingSameNode = draft.Bindings.FirstOrDefault(b => string.Equals(b.NodePath, nodePath, StringComparison.Ordinal));
                     if (!string.IsNullOrWhiteSpace(op.ControlType))
                         controlType = op.ControlType!.Trim();
+                    else if (existingSameNode != null)
+                        controlType = existingSameNode.ControlType;
                     else if (allNodes.TryGetValue(nodePath, out var discovered))
                         controlType = discovered.ControlType;
                     else
                     {
                         errors.Add(new GodotDesignerDiagnostic(GodotDesignerSeverity.Error, "OBFD105",
-                            $"场景中找不到受支持的节点 '{nodePath}'。", nodePath));
+                            $"场景中找不到受支持的节点 '{nodePath}'。", nodePath, nodePath));
                         return false;
                     }
-                    if (!GodotDesignerControlCatalog.IsSupportedControl(controlType))
+
+                    var effectiveKind = op.Kind ?? (!string.IsNullOrWhiteSpace(op.Target) ? GodotDesignerBindingKind.Data : (GodotDesignerBindingKind?)null);
+                    var isBuiltIn = GodotDesignerControlCatalog.IsSupportedControl(controlType);
+                    var isExplicitData = effectiveKind == GodotDesignerBindingKind.Data &&
+                                         !string.IsNullOrWhiteSpace(op.Target) &&
+                                         controlType != "AUIComponent" &&
+                                         GodotDesignerControlCatalog.IsValidExplicitControlType(controlType);
+                    if (!isBuiltIn && !isExplicitData)
                     {
                         errors.Add(new GodotDesignerDiagnostic(GodotDesignerSeverity.Error, "OBFD104",
-                            $"不支持的控件类型 '{controlType}'。", nodePath));
+                            $"不支持的控件类型 '{controlType}'。", nodePath, nodePath));
                         return false;
                     }
+
                     var nodeName = nodePath.Split('/').Last();
-                    var entry = GodotDesignerControlCatalog.CreateDefaultEntry(nodePath, nodeName, controlType);
-                    ApplyEntryOverrides(entry, op);
+                    GodotDesignerBindingEntry entry;
+                    if (isBuiltIn)
+                    {
+                        entry = GodotDesignerControlCatalog.CreateDefaultEntry(nodePath, nodeName, controlType);
+                    }
+                    else
+                    {
+                        entry = new GodotDesignerBindingEntry
+                        {
+                            NodePath = nodePath,
+                            ControlType = controlType,
+                            FieldName = GodotDesignerControlCatalog.DefaultFieldName(nodeName),
+                            Kind = GodotDesignerBindingKind.Data,
+                            MemberName = EditorNaming.DefaultViewMemberName(nodeName),
+                            DataType = "string",
+                            Mode = GodotDesignerBindMode.OneWay,
+                        };
+                    }
+                    if (existingSameNode != null && op.FieldName == null)
+                        entry.FieldName = existingSameNode.FieldName;
+                    // Adding an explicit target on a Button or existing control defaults to Data.
+                    if (!op.Kind.HasValue && !string.IsNullOrWhiteSpace(op.Target))
+                        entry.Kind = GodotDesignerBindingKind.Data;
+                    if (!TryApplyEntryOverrides(entry, op, errors, nodePath))
+                        return false;
+
+                    var newKey = entry.EffectiveTargetKey();
+                    if (draft.Bindings.Any(b => string.Equals(b.NodePath, nodePath, StringComparison.Ordinal) &&
+                        string.Equals(b.EffectiveTargetKey(), newKey, StringComparison.Ordinal)))
+                    {
+                        errors.Add(new GodotDesignerDiagnostic(GodotDesignerSeverity.Error, "OBFD103",
+                            $"节点 '{nodePath}' 的目标 '{newKey}' 已存在绑定，请使用 set 更新。", nodePath, nodePath));
+                        return false;
+                    }
                     draft.Bindings.Add(entry);
                     return true;
                 }
                 case "set":
                 {
                     var nodePath = (op!.NodePath ?? string.Empty).Trim();
-                    var entry = draft.Bindings.FirstOrDefault(b => string.Equals(b.NodePath, nodePath, StringComparison.Ordinal));
-                    if (entry == null)
+                    var index = FindMatchingBindingIndex(draft.Bindings, nodePath, op.MatchTarget, op.Target, op.Kind, out var matchError);
+                    if (index < 0)
                     {
-                        errorCode = "missing_binding";
+                        errorCode = matchError == "ambiguous" ? "validation_failed" : "missing_binding";
                         errors.Add(new GodotDesignerDiagnostic(GodotDesignerSeverity.Error, "OBFD105",
-                            $"找不到节点 '{nodePath}' 的现有绑定。", nodePath));
+                            matchError == "ambiguous"
+                                ? $"节点 '{nodePath}' 存在多条绑定，请通过 matchTarget（或 target/kind）指定目标。"
+                                : $"找不到节点 '{nodePath}' 的现有绑定。",
+                            nodePath, nodePath));
                         return false;
                     }
+                    var entry = draft.Bindings[index];
                     if (!string.IsNullOrWhiteSpace(op.ControlType))
                         entry.ControlType = op.ControlType!.Trim();
-                    ApplyEntryOverrides(entry, op);
+                    if (!TryApplyEntryOverrides(entry, op, errors, nodePath))
+                        return false;
                     return true;
                 }
                 case "remove":
                 {
                     var nodePath = (op!.NodePath ?? string.Empty).Trim();
-                    var index = draft.Bindings.FindIndex(b => string.Equals(b.NodePath, nodePath, StringComparison.Ordinal));
+                    var index = FindMatchingBindingIndex(draft.Bindings, nodePath, op.MatchTarget, op.Target, op.Kind, out var matchError);
                     if (index < 0)
                     {
-                        errorCode = "missing_binding";
+                        errorCode = matchError == "ambiguous" ? "validation_failed" : "missing_binding";
                         errors.Add(new GodotDesignerDiagnostic(GodotDesignerSeverity.Error, "OBFD105",
-                            $"找不到要移除的绑定 '{nodePath}'。", nodePath));
+                            matchError == "ambiguous"
+                                ? $"节点 '{nodePath}' 存在多条绑定，请通过 matchTarget（或 target/kind）指定要移除的目标。"
+                                : $"找不到要移除的绑定 '{nodePath}'。",
+                            nodePath, nodePath));
                         return false;
                     }
                     draft.Bindings.RemoveAt(index);
@@ -619,7 +683,7 @@ namespace ObFramework.GodotEditor.Designer
                             if (!allNodes.TryGetValue(path, out var info))
                             {
                                 errors.Add(new GodotDesignerDiagnostic(GodotDesignerSeverity.Error, "OBFD105",
-                                    $"批量匹配找不到受支持的节点 '{path}'。", path));
+                                    $"批量匹配找不到受支持的节点 '{path}'。", path, path));
                                 return false;
                             }
                             candidates.Add(info);
@@ -642,15 +706,121 @@ namespace ObFramework.GodotEditor.Designer
             }
         }
 
-        private static void ApplyEntryOverrides(GodotDesignerBindingEntry entry, GodotUiBindOperation op)
+        private static int FindMatchingBindingIndex(
+            List<GodotDesignerBindingEntry> bindings,
+            string nodePath,
+            string? matchTarget,
+            string? fallbackTarget,
+            GodotDesignerBindingKind? kind,
+            out string error)
         {
+            error = "missing";
+            var candidates = new List<int>();
+            for (var i = 0; i < bindings.Count; i++)
+            {
+                if (!string.Equals(bindings[i].NodePath, nodePath, StringComparison.Ordinal))
+                    continue;
+                if (kind.HasValue && bindings[i].Kind != kind.Value)
+                    continue;
+                if (matchTarget != null && !MatchesTargetKey(bindings[i], matchTarget))
+                    continue;
+                candidates.Add(i);
+            }
+            if (candidates.Count == 1) return candidates[0];
+            if (candidates.Count > 1 && matchTarget == null && fallbackTarget != null)
+            {
+                var narrowed = candidates.Where(i => MatchesTargetKey(bindings[i], fallbackTarget)).ToList();
+                if (narrowed.Count == 1) return narrowed[0];
+            }
+            if (candidates.Count > 1) error = "ambiguous";
+            return -1;
+        }
+
+        private static bool MatchesTargetKey(GodotDesignerBindingEntry entry, string rawKey)
+        {
+            var key = rawKey.Trim();
+            var entryKey = entry.EffectiveTargetKey();
+            return string.Equals(entry.Target ?? string.Empty, key, StringComparison.Ordinal) ||
+                   string.Equals(entryKey, key, StringComparison.Ordinal) ||
+                   (key.Length == 0 && !entry.HasExplicitTarget && entry.Kind == GodotDesignerBindingKind.Data);
+        }
+
+        private static bool TryApplyEntryOverrides(GodotDesignerBindingEntry entry, GodotUiBindOperation op,
+            List<GodotDesignerDiagnostic> errors, string nodePath)
+        {
+            if (op.Map != null && op.Map.Any(m => m == null || m.Value == null))
+            {
+                errors.Add(new GodotDesignerDiagnostic(GodotDesignerSeverity.Error, "OBFD124",
+                    $"节点 '{nodePath}' 的 Map 包含空条目或缺少 Value。", nodePath, nodePath));
+                return false;
+            }
+            if (op.ClearTransforms)
+            {
+                entry.Format = null;
+                entry.Invert = false;
+                entry.TrueValue = null;
+                entry.FalseValue = null;
+                entry.Map = null;
+                entry.DefaultValue = null;
+                entry.Converter = null;
+                entry.ConvertBack = null;
+                entry.ConverterType = null;
+            }
             if (op.FieldName != null) entry.FieldName = op.FieldName.Trim();
             if (op.Kind.HasValue) entry.Kind = op.Kind.Value;
             if (op.MemberName != null) entry.MemberName = op.MemberName.Trim();
             if (op.DataType != null) entry.DataType = op.DataType.Trim();
             if (op.Mode.HasValue) entry.Mode = op.Mode.Value;
+            if (op.Target != null) entry.Target = GodotDesignerControlCatalog.EmptyToNull(op.Target);
             if (op.Format != null) entry.Format = op.Format.Length == 0 ? null : op.Format;
+            if (op.Invert.HasValue) entry.Invert = op.Invert.Value;
+            if (op.TrueValue != null) entry.TrueValue = op.TrueValue.Clone();
+            if (op.FalseValue != null) entry.FalseValue = op.FalseValue.Clone();
+            if (op.Map != null) entry.Map = op.Map.Count == 0 ? null : op.Map.Select(m => m.Clone()).ToList();
+            if (op.DefaultValue != null) entry.DefaultValue = op.DefaultValue.Clone();
+            if (op.Converter != null) entry.Converter = GodotDesignerControlCatalog.EmptyToNull(op.Converter);
+            if (op.ConvertBack != null) entry.ConvertBack = GodotDesignerControlCatalog.EmptyToNull(op.ConvertBack);
+            if (op.ConverterType != null) entry.ConverterType = GodotDesignerControlCatalog.EmptyToNull(op.ConverterType);
+            if (op.IsAsync.HasValue) entry.IsAsync = op.IsAsync.Value;
+            if (op.CommandParameterType != null)
+                entry.CommandParameterType = GodotDesignerControlCatalog.EmptyToNull(op.CommandParameterType);
+            if (op.AllowConcurrentExecutions.HasValue) entry.AllowConcurrentExecutions = op.AllowConcurrentExecutions.Value;
+            if (op.CancelOnClose.HasValue) entry.CancelOnClose = op.CancelOnClose.Value;
+            if (op.CanExecute != null) entry.CanExecute = GodotDesignerControlCatalog.EmptyToNull(op.CanExecute);
+            if (op.CanExecuteDependsOn != null)
+            {
+                var deps = op.CanExecuteDependsOn.Where(v => !string.IsNullOrWhiteSpace(v))
+                    .Select(v => v.Trim()).Distinct(StringComparer.Ordinal).ToList();
+                entry.CanExecuteDependsOn = deps.Count == 0 ? null : deps;
+            }
+            return true;
         }
+
+        private static object[] FormatMembers(GodotDesignerGenerationResult result) =>
+            result.Members
+                .OrderBy(p => p.Key, StringComparer.Ordinal)
+                .Select(p =>
+                {
+                    var refreshHint = !p.Value.Command && p.Value.Observability == ViewDeclarations.ObservabilityKind.Unobservable
+                        ? GodotDesignerControlCatalog.FormatUnobservableHint(p.Key, result.NotifyPropertySources)
+                        : null;
+                    return (object)new
+                    {
+                        name = p.Key,
+                        type = p.Value.Type,
+                        command = p.Value.Command,
+                        writable = p.Value.Writable,
+                        readable = p.Value.Readable,
+                        observability = p.Value.Observability.ToString(),
+                        refreshHint,
+                        parameterType = p.Value.ParameterType,
+                        isAsync = p.Value.IsAsync,
+                        canExecute = p.Value.CanExecute,
+                        notifyCanExecuteChangedFor = p.Value.NotifyCanExecuteChangedFor,
+                        notifyPropertyChangedFor = p.Value.NotifyPropertyChangedFor,
+                    };
+                })
+                .ToArray();
 
         private static object[] FormatDiagnostics(IReadOnlyList<GodotDesignerDiagnostic> diagnostics) =>
             diagnostics.Select(d => (object)new
@@ -659,6 +829,8 @@ namespace ObFramework.GodotEditor.Designer
                 code = d.Code,
                 message = d.Message,
                 target = d.Target,
+                nodePath = d.NodePath,
+                bindingIndex = d.BindingIndex,
             }).ToArray();
 
         private static GodotUiBridgeOutcome Ok(object payload) =>

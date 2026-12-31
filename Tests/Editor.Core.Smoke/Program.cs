@@ -501,12 +501,15 @@ finally
     }
 }
 
+DesignerShopSmoke.Run();
+DesignerCommandSmoke.Run();
 Console.WriteLine("Editor.Core + Godot Designer smoke checks passed.");
 
-file sealed class SmokeScenePort : IGodotUiScenePort
+internal sealed class SmokeScenePort : IGodotUiScenePort
 {
-    public SmokeScenePort(string root, string scenePath, string windowName, Dictionary<string, GodotDesignerSceneNodeInfo> nodes)
+    public SmokeScenePort(string root, string scenePath, string windowName, Dictionary<string, GodotDesignerSceneNodeInfo> nodes, string? rawMetadata = null)
     {
+        RawMetadata = rawMetadata;
         ProjectRoot = root;
         ScenePath = scenePath;
         WindowName = windowName;

@@ -27,6 +27,10 @@ namespace ObFramework.GodotEditor
             _ => null,
         };
 
+        /// <summary>Allows explicit-target bindings on any Godot Control while keeping auto-batch scoped to built-ins.</summary>
+        public static string? ResolveBindableControlType(Node node) =>
+            ResolveSupportedControlType(node) ?? (node is Control ? node.GetClass() : null);
+
         public static void CollectWindowCandidates(Node node, List<Node> results)
         {
             if (!GodotObject.IsInstanceValid(node))

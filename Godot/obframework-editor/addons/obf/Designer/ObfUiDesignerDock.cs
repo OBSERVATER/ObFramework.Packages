@@ -32,6 +32,9 @@ public partial class ObfUiDesignerDock : EditorDock
     private List<GodotDesignerDiagnostic> _diagnostics = new();
     private int _selectedIndex = -1;
     private Dictionary<string, ViewDeclarations.Member> _viewMembers = new();
+    private Dictionary<string, List<ViewDeclarations.MethodSignature>> _viewMethods = new();
+    private Dictionary<string, List<ViewDeclarations.MethodSignature>> _windowMethods = new();
+    private Dictionary<string, List<string>> _notifyPropertySources = new();
     private string _indexedView = string.Empty;
 
     // Top controls
@@ -56,6 +59,7 @@ public partial class ObfUiDesignerDock : EditorDock
     // Body controls
     private TabContainer _tabs = null!;
     private Button _addSelectedButton = null!;
+    private Button _addTargetButton = null!;
     private Button _refreshButton = null!;
     private Tree _bindingTree = null!;
     private VBoxContainer _editorPanel = null!;
@@ -66,11 +70,36 @@ public partial class ObfUiDesignerDock : EditorDock
     private Label _entryControlTypeLabel = null!;
     private LineEdit _entryFieldEdit = null!;
     private OptionButton _entryKindOption = null!;
+    private LineEdit _entryTargetEdit = null!;
+    private OptionButton _entryTargetPresetOption = null!;
     private LineEdit _entryMemberEdit = null!;
     private OptionButton _existingMemberOption = null!;
+    private Label _refreshHintLabel = null!;
+    private LineEdit _entryDataTypeEdit = null!;
     private OptionButton _entryDataTypeOption = null!;
     private OptionButton _entryModeOption = null!;
+    private VBoxContainer _transformPanel = null!;
     private LineEdit _entryFormatEdit = null!;
+    private CheckBox _entryInvertCheck = null!;
+    private OptionButton _entryTrueKindOption = null!;
+    private LineEdit _entryTrueValueEdit = null!;
+    private OptionButton _entryFalseKindOption = null!;
+    private LineEdit _entryFalseValueEdit = null!;
+    private OptionButton _entryDefaultKindOption = null!;
+    private LineEdit _entryDefaultValueEdit = null!;
+    private TextEdit _entryMapEdit = null!;
+    private OptionButton _localConverterOption = null!;
+    private LineEdit _entryConverterEdit = null!;
+    private LineEdit _entryConvertBackEdit = null!;
+    private LineEdit _entryConverterTypeEdit = null!;
+    private VBoxContainer _commandPanel = null!;
+    private CheckBox _entryAsyncCheck = null!;
+    private CheckBox _entryAllowConcurrentCheck = null!;
+    private CheckBox _entryCancelOnCloseCheck = null!;
+    private LineEdit _entryCommandParamEdit = null!;
+    private OptionButton _canExecuteOption = null!;
+    private LineEdit _entryCanExecuteEdit = null!;
+    private LineEdit _entryCanExecuteDepsEdit = null!;
     private Button _removeBindingButton = null!;
     private ItemList _eventCommandList = null!;
 
@@ -272,6 +301,10 @@ public partial class ObfUiDesignerDock : EditorDock
         _addSelectedButton.Pressed += OnAddSelectedControlsPressed;
         toolbar.AddChild(_addSelectedButton);
 
+        _addTargetButton = new Button { Text = "添加目标", TooltipText = "为当前选中绑定的同一控件添加另一个 Target 数据绑定" };
+        _addTargetButton.Pressed += OnAddTargetPressed;
+        toolbar.AddChild(_addTargetButton);
+
         _applyPreview = new Button { Text = "应用预览" };
         _applyPreview.Pressed += OnApplyPreviewPressed;
         toolbar.AddChild(_applyPreview);
@@ -292,7 +325,7 @@ public partial class ObfUiDesignerDock : EditorDock
 
         _bindingTree = new Tree
         {
-            Columns = 6,
+            Columns = 7,
             ColumnTitlesVisible = true,
             HideRoot = true,
             SelectMode = Tree.SelectModeEnum.Row,
@@ -304,12 +337,13 @@ public partial class ObfUiDesignerDock : EditorDock
             Callable.From<Vector2, Variant>(_DropData));
         _bindingTree.SetColumnTitle(0, "节点");
         _bindingTree.SetColumnTitle(1, "控件");
-        _bindingTree.SetColumnTitle(2, "属性/命令");
-        _bindingTree.SetColumnTitle(3, "类型");
-        _bindingTree.SetColumnTitle(4, "模式");
-        _bindingTree.SetColumnTitle(5, "状态");
-        int[] columnWeights = { 3, 2, 3, 2, 2, 2 };
-        for (var col = 0; col < 6; col++)
+        _bindingTree.SetColumnTitle(2, "目标");
+        _bindingTree.SetColumnTitle(3, "属性/命令");
+        _bindingTree.SetColumnTitle(4, "类型");
+        _bindingTree.SetColumnTitle(5, "模式");
+        _bindingTree.SetColumnTitle(6, "状态");
+        int[] columnWeights = { 3, 2, 2, 3, 2, 2, 2 };
+        for (var col = 0; col < 7; col++)
         {
             _bindingTree.SetColumnExpand(col, true);
             _bindingTree.SetColumnExpandRatio(col, columnWeights[col]);
@@ -374,12 +408,34 @@ public partial class ObfUiDesignerDock : EditorDock
 
         _entryMemberEdit = AddFieldRow(editGrid, "属性/命令名:", "例如 PlayerName", _ => CommitSelectedEntryEdit("修改绑定属性名"));
 
+        editGrid.AddChild(new Label { Text = "目标属性(Target):" });
+        var targetBox = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        _entryTargetPresetOption = new OptionButton { FitToLongestItem = false, CustomMinimumSize = new Vector2(92, 0) };
+        _entryTargetPresetOption.AddItem("(默认)");
+        foreach (var targetName in GodotDesignerControlCatalog.CommonTargets)
+            _entryTargetPresetOption.AddItem(targetName);
+        _entryTargetPresetOption.ItemSelected += OnTargetPresetPicked;
+        targetBox.AddChild(_entryTargetPresetOption);
+        _entryTargetEdit = new LineEdit { PlaceholderText = "留空使用默认目标，如 Visible / Modulate", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        _entryTargetEdit.TextSubmitted += _ => CommitSelectedEntryEdit("修改目标属性");
+        _entryTargetEdit.FocusExited += () => CommitSelectedEntryEdit("修改目标属性");
+        targetBox.AddChild(_entryTargetEdit);
+        editGrid.AddChild(targetBox);
+
         editGrid.AddChild(new Label { Text = "数据类型:" });
-        _entryDataTypeOption = new OptionButton { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        var typeBox = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        _entryDataTypeOption = new OptionButton { FitToLongestItem = false, CustomMinimumSize = new Vector2(92, 0) };
+        _entryDataTypeOption.AddItem("(自定义)");
         foreach (var dataType in DataTypes)
             _entryDataTypeOption.AddItem(dataType);
-        _entryDataTypeOption.ItemSelected += _ => CommitSelectedEntryEdit("修改绑定数据类型");
-        editGrid.AddChild(_entryDataTypeOption);
+        _entryDataTypeOption.AddItem("bool?");
+        _entryDataTypeOption.ItemSelected += OnDataTypePresetPicked;
+        typeBox.AddChild(_entryDataTypeOption);
+        _entryDataTypeEdit = new LineEdit { PlaceholderText = "如 int / decimal / Game.UI.Rarity", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        _entryDataTypeEdit.TextSubmitted += _ => CommitSelectedEntryEdit("修改绑定数据类型");
+        _entryDataTypeEdit.FocusExited += () => CommitSelectedEntryEdit("修改绑定数据类型");
+        typeBox.AddChild(_entryDataTypeEdit);
+        editGrid.AddChild(typeBox);
 
         editGrid.AddChild(new Label { Text = "绑定模式:" });
         _entryModeOption = new OptionButton { SizeFlagsHorizontal = SizeFlags.ExpandFill };
@@ -388,7 +444,70 @@ public partial class ObfUiDesignerDock : EditorDock
         _entryModeOption.ItemSelected += _ => CommitSelectedEntryEdit("修改绑定模式");
         editGrid.AddChild(_entryModeOption);
 
-        _entryFormatEdit = AddFieldRow(editGrid, "Format (可选):", "留空使用默认转换", _ => CommitSelectedEntryEdit("修改绑定格式"));
+        _refreshHintLabel = new Label
+        {
+            Visible = false,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            AutowrapMode = TextServer.AutowrapMode.WordSmart,
+        };
+        _editorPanel.AddChild(_refreshHintLabel);
+
+        _transformPanel = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        _editorPanel.AddChild(_transformPanel);
+        var transformGrid = new GridContainer { Columns = 2, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        _transformPanel.AddChild(transformGrid);
+        _entryFormatEdit = AddFieldRow(transformGrid, "Format (可选):", "留空使用默认转换，如 金币: {0}", _ => CommitSelectedEntryEdit("修改绑定格式"));
+
+        transformGrid.AddChild(new Label { Text = "布尔取反:" });
+        _entryInvertCheck = new CheckBox { Text = "Invert" };
+        _entryInvertCheck.Toggled += _ => CommitSelectedEntryEdit("修改布尔取反");
+        transformGrid.AddChild(_entryInvertCheck);
+
+        (_entryTrueKindOption, _entryTrueValueEdit) = AddConstantRow(transformGrid, "TrueValue:", "真值常量");
+        (_entryFalseKindOption, _entryFalseValueEdit) = AddConstantRow(transformGrid, "FalseValue:", "假值常量");
+        (_entryDefaultKindOption, _entryDefaultValueEdit) = AddConstantRow(transformGrid, "DefaultValue:", "缺省/空值常量");
+
+        transformGrid.AddChild(new Label { Text = "枚举 Map:" });
+        _entryMapEdit = new TextEdit
+        {
+            PlaceholderText = "每行一项：Game.UI.Rarity.Rare = 稀有\n枚举值用 enum(Game.UI.Style.Gold)，类型用 typeof(int)",
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            CustomMinimumSize = new Vector2(0, 56),
+        };
+        _entryMapEdit.FocusExited += () => CommitSelectedEntryEdit("修改枚举映射");
+        transformGrid.AddChild(_entryMapEdit);
+
+        transformGrid.AddChild(new Label { Text = "本地转换方法:" });
+        _localConverterOption = new OptionButton { SizeFlagsHorizontal = SizeFlags.ExpandFill, FitToLongestItem = false, ClipText = true };
+        _localConverterOption.ItemSelected += OnLocalConverterPicked;
+        transformGrid.AddChild(_localConverterOption);
+        _entryConverterEdit = AddFieldRow(transformGrid, "Converter:", "本地或静态方法名", _ => CommitSelectedEntryEdit("修改 Converter"));
+        _entryConvertBackEdit = AddFieldRow(transformGrid, "ConvertBack:", "TwoWay 反向方法名", _ => CommitSelectedEntryEdit("修改 ConvertBack"));
+        _entryConverterTypeEdit = AddFieldRow(transformGrid, "ConverterType:", "留空使用当前窗口，如 Game.UI.ShopConverters", _ => CommitSelectedEntryEdit("修改 ConverterType"));
+
+        _commandPanel = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, Visible = false };
+        _editorPanel.AddChild(_commandPanel);
+        var commandGrid = new GridContainer { Columns = 2, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        _commandPanel.AddChild(commandGrid);
+        commandGrid.AddChild(new Label { Text = "异步选项:" });
+        var asyncBox = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        _entryAsyncCheck = new CheckBox { Text = "Async" };
+        _entryAsyncCheck.Toggled += _ => CommitSelectedEntryEdit("修改命令异步标志");
+        asyncBox.AddChild(_entryAsyncCheck);
+        _entryAllowConcurrentCheck = new CheckBox { Text = "允许并发" };
+        _entryAllowConcurrentCheck.Toggled += _ => CommitSelectedEntryEdit("修改命令并发标志");
+        asyncBox.AddChild(_entryAllowConcurrentCheck);
+        _entryCancelOnCloseCheck = new CheckBox { Text = "关闭取消", ButtonPressed = true };
+        _entryCancelOnCloseCheck.Toggled += _ => CommitSelectedEntryEdit("修改命令关闭取消");
+        asyncBox.AddChild(_entryCancelOnCloseCheck);
+        commandGrid.AddChild(asyncBox);
+        _entryCommandParamEdit = AddFieldRow(commandGrid, "命令参数类型:", "Button 留空；输入/开关/滑条可填如 int / string", _ => CommitSelectedEntryEdit("修改命令参数类型"));
+        commandGrid.AddChild(new Label { Text = "已有 CanExecute:" });
+        _canExecuteOption = new OptionButton { SizeFlagsHorizontal = SizeFlags.ExpandFill, FitToLongestItem = false, ClipText = true };
+        _canExecuteOption.ItemSelected += OnCanExecutePicked;
+        commandGrid.AddChild(_canExecuteOption);
+        _entryCanExecuteEdit = AddFieldRow(commandGrid, "CanExecute:", "如 CanBuy", _ => CommitSelectedEntryEdit("修改 CanExecute"));
+        _entryCanExecuteDepsEdit = AddFieldRow(commandGrid, "CanExecute 依赖:", "逗号分隔属性名，如 Gold, Price", _ => CommitSelectedEntryEdit("修改 CanExecute 依赖"));
 
         _removeBindingButton = new Button { Text = "删除当前绑定" };
         _removeBindingButton.Pressed += OnRemoveBindingPressed;
@@ -439,6 +558,32 @@ public partial class ObfUiDesignerDock : EditorDock
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
         };
         parent.AddChild(_resultLabel);
+    }
+
+    private (OptionButton Kind, LineEdit Value) AddConstantRow(GridContainer grid, string label, string placeholder)
+    {
+        grid.AddChild(new Label { Text = label });
+        var row = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        var kind = new OptionButton { FitToLongestItem = false, CustomMinimumSize = new Vector2(88, 0) };
+        kind.AddItem("(未设)", 0);
+        kind.AddItem("string", 1);
+        kind.AddItem("bool", 2);
+        kind.AddItem("int", 3);
+        kind.AddItem("long", 4);
+        kind.AddItem("float", 5);
+        kind.AddItem("double", 6);
+        kind.AddItem("char", 7);
+        kind.AddItem("null", 8);
+        kind.AddItem("enum", 9);
+        kind.AddItem("type", 10);
+        kind.ItemSelected += _ => CommitSelectedEntryEdit("修改转换常量");
+        row.AddChild(kind);
+        var value = new LineEdit { PlaceholderText = placeholder, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        value.TextSubmitted += _ => CommitSelectedEntryEdit("修改转换常量");
+        value.FocusExited += () => CommitSelectedEntryEdit("修改转换常量");
+        row.AddChild(value);
+        grid.AddChild(row);
+        return (kind, value);
     }
 
     private static LineEdit AddFieldRow(GridContainer grid, string label, string placeholder, Action<string> onSubmitted)
@@ -631,7 +776,8 @@ public partial class ObfUiDesignerDock : EditorDock
 
         var candidates = nodes.Where(n => GodotObject.IsInstanceValid(n) && _windowRoot.IsAncestorOf(n))
             .Select(n => new GodotDesignerSceneNodeInfo(_windowRoot.GetPathTo(n).ToString(),
-                ResolveSupportedControlType(n) ?? string.Empty)).ToList();
+                ResolveSupportedControlType(n) ?? string.Empty))
+            .Where(n => n.ControlType.Length > 0).ToList();
         var context = ReadContextFields();
         var probe = GodotDesignerMetadataCodec.Clone(context);
         probe.Bindings.Clear();
@@ -690,12 +836,53 @@ public partial class ObfUiDesignerDock : EditorDock
         }
     }
 
+    private void OnAddTargetPressed()
+    {
+        if (_selectedIndex < 0 || _selectedIndex >= _config.Bindings.Count)
+        {
+            _resultLabel.Text = "请先在列表中选中一条已有绑定，再为其添加新的 Target。";
+            return;
+        }
+        var source = _config.Bindings[_selectedIndex];
+        if (source.Kind == GodotDesignerBindingKind.Component)
+        {
+            _resultLabel.Text = "子组件引用不支持额外 Target。";
+            return;
+        }
+        var next = GodotDesignerMetadataCodec.Clone(_config);
+        var usedTargets = new HashSet<string>(
+            next.Bindings.Where(b => b.NodePath == source.NodePath).Select(b => b.EffectiveTargetKey()),
+            StringComparer.Ordinal);
+        if (next.Bindings.Any(b => b.NodePath == source.NodePath && b.Kind == GodotDesignerBindingKind.Command) &&
+            GodotDesignerControlCatalog.TryGet(source.ControlType, out var cmdSpec) && cmdSpec.InteractableTarget != null)
+            usedTargets.Add(cmdSpec.InteractableTarget);
+        var suggested = GodotDesignerControlCatalog.CommonTargets.FirstOrDefault(t => !usedTargets.Contains(t)) ?? "Visible";
+        var targetType = GodotDesignerControlCatalog.TryGetKnownTargetType(source.ControlType, suggested, out var known) ? known : "string";
+        next.Bindings.Add(new GodotDesignerBindingEntry
+        {
+            NodePath = source.NodePath,
+            ControlType = source.ControlType,
+            FieldName = source.FieldName,
+            Kind = GodotDesignerBindingKind.Data,
+            Target = suggested,
+            MemberName = EditorNaming.DefaultViewMemberName(source.NodePath.Split('/').Last()) + suggested,
+            DataType = targetType,
+            Mode = GodotDesignerBindMode.OneWay,
+        });
+        _selectedIndex = next.Bindings.Count - 1;
+        ShowPreview(next);
+        _resultLabel.Text = $"已为 '{source.NodePath}' 添加目标 '{suggested}' 预览，请确认属性名后应用。";
+    }
+
     private GodotDesignerGenerationResult RunDesigner(GodotDesignerConfig config, bool write)
     {
         var result = GodotDesignerWorkspace.Run(ProjectSettings.GlobalizePath("res://"), config,
             _sceneFilePath, CollectSceneNodeSnapshot(config), write);
         _diagnostics = new List<GodotDesignerDiagnostic>(result.Diagnostics);
         _viewMembers = result.Members;
+        _viewMethods = result.ViewMethods;
+        _windowMethods = result.WindowMethods;
+        _notifyPropertySources = result.NotifyPropertySources;
         _indexedView = config.Namespace + "." + config.ViewName;
         return result;
     }
@@ -824,21 +1011,61 @@ public partial class ObfUiDesignerDock : EditorDock
 
     private void OnDiagnosticSelected(long index)
     {
-        if (index < 0 || index >= _diagnostics.Count || _windowRoot == null || !GodotObject.IsInstanceValid(_windowRoot))
+        if (index < 0 || index >= _diagnostics.Count)
             return;
-        var target = _diagnostics[(int)index].Target;
-        if (string.IsNullOrEmpty(target))
-            return;
-        _selectedIndex = _config.Bindings.FindIndex(b => b.NodePath == target);
-        if (_selectedIndex < 0) return;
-        _tabs.CurrentTab = 0;
-        RefreshUi();
-        var node = _windowRoot.GetNodeOrNull(target);
-        if (node != null && _selection != null)
+        var diag = _diagnostics[(int)index];
+        var contextControl = diag.Target switch
         {
-            _selection.Clear();
-            _selection.AddNode(node);
+            "Namespace" => _namespaceEdit,
+            "ViewName" => _viewNameEdit,
+            "WindowName" => _windowNameEdit,
+            "ContractName" => _contractNameEdit,
+            "ArchitectureType" => _architectureEdit,
+            "ScriptDirectory" => _scriptDirEdit,
+            _ => null,
+        };
+        if (contextControl != null)
+        {
+            _toggleContextButton.ButtonPressed = true;
+            _contextPanel.Visible = true;
+            contextControl.GrabFocus();
+            _resultLabel.Text = diag.ToString();
+            return;
         }
+        if (diag.Target == "Level")
+        {
+            _toggleContextButton.ButtonPressed = true;
+            _contextPanel.Visible = true;
+            _levelOption.GrabFocus();
+            _resultLabel.Text = diag.ToString();
+            return;
+        }
+        if (_windowRoot == null || !GodotObject.IsInstanceValid(_windowRoot))
+            return;
+
+        var targetIndex = diag.BindingIndex >= 0 && diag.BindingIndex < _config.Bindings.Count
+            ? diag.BindingIndex
+            : -1;
+        var nodePath = !string.IsNullOrEmpty(diag.NodePath) ? diag.NodePath : diag.Target;
+        if (targetIndex < 0 && !string.IsNullOrEmpty(nodePath))
+            targetIndex = _config.Bindings.FindIndex(b => b.NodePath == nodePath);
+        if (targetIndex >= 0)
+        {
+            _selectedIndex = targetIndex;
+            _tabs.CurrentTab = 0;
+            RefreshUi();
+            nodePath = _config.Bindings[targetIndex].NodePath;
+        }
+        if (!string.IsNullOrEmpty(nodePath))
+        {
+            var node = _windowRoot.GetNodeOrNull(nodePath);
+            if (node != null && _selection != null)
+            {
+                _selection.Clear();
+                _selection.AddNode(node);
+            }
+        }
+        _resultLabel.Text = diag.ToString();
     }
 
     private void OnLocateEntryNodePressed()
@@ -868,7 +1095,7 @@ public partial class ObfUiDesignerDock : EditorDock
             _resultLabel.Text = "请在 SceneTree 中选中一个窗口子节点后再点击替换。";
             return;
         }
-        var controlType = ResolveSupportedControlType(node);
+        var controlType = ObFramework.GodotEditor.GodotUiControlResolver.ResolveBindableControlType(node);
         if (controlType == null)
         {
             _resultLabel.Text = $"节点 '{node.Name}' 的类型 ({node.GetClass()}) 不受支持。";
@@ -916,7 +1143,48 @@ public partial class ObfUiDesignerDock : EditorDock
             else
                 entry.DataType = _config.Bindings.First(b => b.Kind == entry.Kind && b.MemberName.Trim() == member).DataType;
         }
+        else if (entry.Kind == GodotDesignerBindingKind.Command && _viewMembers.TryGetValue(member, out var cmdDecl))
+        {
+            entry.CommandParameterType = cmdDecl.ParameterType;
+            entry.IsAsync = cmdDecl.IsAsync;
+            entry.CanExecute = cmdDecl.CanExecute;
+            entry.AllowConcurrentExecutions = cmdDecl.AllowConcurrentExecutions;
+            entry.CancelOnClose = cmdDecl.CancelOnClose;
+        }
         CommitConfig(next, "OBF: 复用已有 View 成员");
+    }
+
+    private void OnTargetPresetPicked(long index)
+    {
+        if (_updatingUi || _selectedIndex < 0 || _selectedIndex >= _config.Bindings.Count)
+            return;
+        _entryTargetEdit.Text = index <= 0 ? string.Empty : _entryTargetPresetOption.GetItemText((int)index);
+        CommitSelectedEntryEdit("OBF: 修改目标属性");
+    }
+
+    private void OnDataTypePresetPicked(long index)
+    {
+        if (_updatingUi || index <= 0 || _selectedIndex < 0 || _selectedIndex >= _config.Bindings.Count)
+            return;
+        _entryDataTypeEdit.Text = _entryDataTypeOption.GetItemText((int)index);
+        CommitSelectedEntryEdit("OBF: 修改绑定数据类型");
+    }
+
+    private void OnLocalConverterPicked(long index)
+    {
+        if (_updatingUi || index <= 0 || _selectedIndex < 0 || _selectedIndex >= _config.Bindings.Count)
+            return;
+        _entryConverterEdit.Text = _localConverterOption.GetItemText((int)index);
+        _entryConverterTypeEdit.Text = string.Empty;
+        CommitSelectedEntryEdit("OBF: 选择本地转换方法");
+    }
+
+    private void OnCanExecutePicked(long index)
+    {
+        if (_updatingUi || index <= 0 || _selectedIndex < 0 || _selectedIndex >= _config.Bindings.Count)
+            return;
+        _entryCanExecuteEdit.Text = _canExecuteOption.GetItemText((int)index);
+        CommitSelectedEntryEdit("OBF: 选择 CanExecute 方法");
     }
 
     private void CommitSelectedEntryEdit(string actionName)
@@ -928,14 +1196,97 @@ public partial class ObfUiDesignerDock : EditorDock
         entry.FieldName = _entryFieldEdit.Text.Trim();
         entry.Kind = (GodotDesignerBindingKind)_entryKindOption.GetSelectedId();
         entry.MemberName = _entryMemberEdit.Text.Trim();
-        entry.DataType = _entryDataTypeOption.Selected >= 0 && _entryDataTypeOption.Selected < DataTypes.Length
-            ? DataTypes[_entryDataTypeOption.Selected]
-            : "string";
+        var targetText = _entryTargetEdit.Text.Trim();
+        entry.Target = targetText.Length == 0 ? null : targetText;
+        var dataType = _entryDataTypeEdit.Text.Trim();
+        entry.DataType = dataType.Length == 0 ? "string" : dataType;
         entry.Mode = (GodotDesignerBindMode)_entryModeOption.GetSelectedId();
         entry.Format = string.IsNullOrEmpty(_entryFormatEdit.Text) ? null : _entryFormatEdit.Text;
+        entry.Invert = _entryInvertCheck.ButtonPressed;
+        entry.TrueValue = ReadConstant(_entryTrueKindOption, _entryTrueValueEdit);
+        entry.FalseValue = ReadConstant(_entryFalseKindOption, _entryFalseValueEdit);
+        entry.DefaultValue = ReadConstant(_entryDefaultKindOption, _entryDefaultValueEdit);
+        entry.Map = ParseMapText(_entryMapEdit.Text, out var mapError);
+        if (mapError != null)
+        {
+            _resultLabel.Text = mapError;
+            return;
+        }
+        entry.Converter = GodotDesignerControlCatalog.EmptyToNull(_entryConverterEdit.Text);
+        entry.ConvertBack = GodotDesignerControlCatalog.EmptyToNull(_entryConvertBackEdit.Text);
+        entry.ConverterType = GodotDesignerControlCatalog.EmptyToNull(_entryConverterTypeEdit.Text);
+        entry.IsAsync = _entryAsyncCheck.ButtonPressed;
+        entry.AllowConcurrentExecutions = _entryAllowConcurrentCheck.ButtonPressed;
+        entry.CancelOnClose = _entryCancelOnCloseCheck.ButtonPressed;
+        entry.CommandParameterType = GodotDesignerControlCatalog.EmptyToNull(_entryCommandParamEdit.Text);
+        entry.CanExecute = GodotDesignerControlCatalog.EmptyToNull(_entryCanExecuteEdit.Text);
+        var deps = _entryCanExecuteDepsEdit.Text
+            .Split(',', StringSplitOptions.RemoveEmptyEntries)
+            .Select(s => s.Trim())
+            .Where(s => s.Length > 0)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        entry.CanExecuteDependsOn = deps.Count == 0 ? null : deps;
 
         CommitConfig(next, actionName);
     }
+
+    private static GodotDesignerConstant? ReadConstant(OptionButton kindOption, LineEdit valueEdit)
+    {
+        switch (kindOption.GetSelectedId())
+        {
+            case 1: return new GodotDesignerConstant { Kind = GodotDesignerConstantKind.String, Value = valueEdit.Text };
+            case 2: return new GodotDesignerConstant { Kind = GodotDesignerConstantKind.Bool, Value = valueEdit.Text.Trim() };
+            case 3: return new GodotDesignerConstant { Kind = GodotDesignerConstantKind.Int, Value = valueEdit.Text.Trim() };
+            case 4: return new GodotDesignerConstant { Kind = GodotDesignerConstantKind.Long, Value = valueEdit.Text.Trim() };
+            case 5: return new GodotDesignerConstant { Kind = GodotDesignerConstantKind.Float, Value = valueEdit.Text.Trim() };
+            case 6: return new GodotDesignerConstant { Kind = GodotDesignerConstantKind.Double, Value = valueEdit.Text.Trim() };
+            case 7: return new GodotDesignerConstant { Kind = GodotDesignerConstantKind.Char, Value = valueEdit.Text };
+            case 8: return new GodotDesignerConstant { Kind = GodotDesignerConstantKind.Null, Value = string.Empty };
+            case 9:
+            {
+                var raw = valueEdit.Text.Trim();
+                var dot = raw.LastIndexOf('.');
+                return dot > 0 && dot < raw.Length - 1
+                    ? new GodotDesignerConstant { Kind = GodotDesignerConstantKind.Enum, EnumType = raw.Substring(0, dot).Trim(), Value = raw.Substring(dot + 1).Trim() }
+                    : new GodotDesignerConstant { Kind = GodotDesignerConstantKind.Enum, Value = raw };
+            }
+            case 10: return new GodotDesignerConstant { Kind = GodotDesignerConstantKind.Type, Value = valueEdit.Text.Trim() };
+            default: return null;
+        }
+    }
+
+    private static void WriteConstant(OptionButton kindOption, LineEdit valueEdit, GodotDesignerConstant? value)
+    {
+        if (value == null)
+        {
+            kindOption.Select(0);
+            valueEdit.Text = string.Empty;
+            return;
+        }
+        var id = value.Kind switch
+        {
+            GodotDesignerConstantKind.String => 1,
+            GodotDesignerConstantKind.Bool => 2,
+            GodotDesignerConstantKind.Int => 3,
+            GodotDesignerConstantKind.Long => 4,
+            GodotDesignerConstantKind.Float => 5,
+            GodotDesignerConstantKind.Double => 6,
+            GodotDesignerConstantKind.Char => 7,
+            GodotDesignerConstantKind.Null => 8,
+            GodotDesignerConstantKind.Enum => 9,
+            GodotDesignerConstantKind.Type => 10,
+            _ => 0,
+        };
+        kindOption.Select(id);
+        valueEdit.Text = value.Kind == GodotDesignerConstantKind.Enum && !string.IsNullOrEmpty(value.EnumType)
+            ? value.EnumType + "." + value.Value
+            : value.Value;
+    }
+
+    private static string FormatMapText(List<GodotDesignerMapEntry>? map) => GodotDesignerMapTextCodec.Format(map);
+
+    private static List<GodotDesignerMapEntry>? ParseMapText(string text, out string? error) => GodotDesignerMapTextCodec.Parse(text, out error);
 
     private void OnRemoveBindingPressed()
     {
@@ -1081,6 +1432,7 @@ public partial class ObfUiDesignerDock : EditorDock
             _validateButton.Disabled = !hasWindow;
             _generateButton.Disabled = !hasWindow || _preview;
             _addSelectedButton.Disabled = !hasWindow;
+            _addTargetButton.Disabled = !hasWindow || _selectedIndex < 0 || _selectedIndex >= _config.Bindings.Count;
             _refreshButton.Disabled = _sceneRoot == null;
 
             RefreshBindingTree();
@@ -1101,9 +1453,13 @@ public partial class ObfUiDesignerDock : EditorDock
         var root = _bindingTree.CreateItem();
         var counts = _config.Bindings.GroupBy(GodotDesignerBatch.ReferenceKey)
             .ToDictionary(g => g.Key, g => g.Count());
-        var diagByTarget = _diagnostics
-            .Where(d => !string.IsNullOrEmpty(d.Target))
-            .GroupBy(d => d.Target, StringComparer.Ordinal)
+        var diagByIndex = _diagnostics
+            .Where(d => d.BindingIndex >= 0)
+            .GroupBy(d => d.BindingIndex)
+            .ToDictionary(g => g.Key, g => g.ToList());
+        var diagByNode = _diagnostics
+            .Where(d => d.BindingIndex < 0 && !string.IsNullOrEmpty(d.NodePath))
+            .GroupBy(d => d.NodePath, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
 
         for (var i = 0; i < _config.Bindings.Count; i++)
@@ -1114,25 +1470,34 @@ public partial class ObfUiDesignerDock : EditorDock
             item.SetText(0, entry.NodePath);
             item.SetText(1, entry.ControlType);
             var child = entry.Kind == GodotDesignerBindingKind.Component;
+            var isCmd = entry.Kind == GodotDesignerBindingKind.Command;
             var references = counts[GodotDesignerBatch.ReferenceKey(entry)];
             var member = child ? entry.FieldName : entry.MemberName;
-            item.SetText(2, $"{member} ×{references}");
-            item.SetText(3, entry.Kind == GodotDesignerBindingKind.Command ? "(cmd)" : entry.DataType);
-            item.SetText(4, entry.Kind == GodotDesignerBindingKind.Command ? "Event" : entry.Mode.ToString());
-            item.SetTooltipText(0, entry.NodePath);
-            item.SetTooltipText(1, entry.ControlType);
-            item.SetTooltipText(2, $"{member} 在当前配置中引用 {references} 次");
-            if (child)
+            var targetLabel = child ? "组件" : isCmd ? "Command" : (entry.HasExplicitTarget ? entry.Target! : "(默认)");
+            item.SetText(2, targetLabel);
+            item.SetText(3, $"{member} ×{references}");
+            var typeLabel = child ? "子组件" : isCmd ? (entry.IsAsync ? "async cmd" : "cmd") : entry.DataType;
+            if (!child && !isCmd && _viewMembers.TryGetValue(entry.MemberName.Trim(), out var info))
             {
-                item.SetText(3, "子组件");
-                item.SetText(4, "引用");
+                typeLabel += info.Observability switch
+                {
+                    ViewDeclarations.ObservabilityKind.BindableProperty => " [Bindable]",
+                    ViewDeclarations.ObservabilityKind.ComputedObservable => " [计算]",
+                    ViewDeclarations.ObservabilityKind.Unobservable => " [普通!]",
+                    _ => string.Empty,
+                };
             }
-            item.SetTooltipText(3, item.GetText(3));
-            item.SetTooltipText(4, item.GetText(4));
+            item.SetText(4, typeLabel);
+            item.SetText(5, child ? "引用" : isCmd ? "Event" : entry.Mode.ToString());
+            for (var col = 0; col < 6; col++)
+                item.SetTooltipText(col, item.GetText(col));
 
             var status = "OK";
             var color = GetEditorColor("success_color", new Color(0.45f, 0.85f, 0.45f));
-            if (diagByTarget.TryGetValue(entry.NodePath, out var diags))
+            var diags = new List<GodotDesignerDiagnostic>();
+            if (diagByIndex.TryGetValue(i, out var rowDiags)) diags.AddRange(rowDiags);
+            if (diagByNode.TryGetValue(entry.NodePath, out var nodeDiags)) diags.AddRange(nodeDiags);
+            if (diags.Count > 0)
             {
                 if (diags.Any(d => d.IsError))
                 {
@@ -1145,8 +1510,8 @@ public partial class ObfUiDesignerDock : EditorDock
                     color = GetEditorColor("warning_color", new Color(1f, 0.85f, 0.4f));
                 }
             }
-            item.SetText(5, status);
-            item.SetCustomColor(5, color);
+            item.SetText(6, status);
+            item.SetCustomColor(6, color);
 
             if (i == _selectedIndex)
                 item.Select(0);
@@ -1157,61 +1522,121 @@ public partial class ObfUiDesignerDock : EditorDock
 
     private void RefreshEntryEditor()
     {
-        if (_selectedIndex < 0 || _selectedIndex >= _config.Bindings.Count)
+        var prevUpdating = _updatingUi;
+        _updatingUi = true;
+        try
         {
-            _editorEmptyLabel.Visible = true;
-            _editorPanel.Visible = false;
-            return;
+            if (_selectedIndex < 0 || _selectedIndex >= _config.Bindings.Count)
+            {
+                _editorEmptyLabel.Visible = true;
+                _editorPanel.Visible = false;
+                return;
+            }
+
+            var entry = _config.Bindings[_selectedIndex];
+            _editorEmptyLabel.Visible = false;
+            _editorPanel.Visible = true;
+
+            var exists = _windowRoot != null && GodotObject.IsInstanceValid(_windowRoot) && _windowRoot.GetNodeOrNull(entry.NodePath) != null;
+            _entryNodeLabel.Text = exists ? entry.NodePath : $"{entry.NodePath} (缺失)";
+            _entryControlTypeLabel.Text = entry.ControlType;
+            _entryFieldEdit.Text = entry.FieldName;
+            _entryMemberEdit.Text = entry.MemberName;
+            _entryTargetEdit.Text = entry.Target ?? string.Empty;
+            var presetTargetIdx = entry.HasExplicitTarget ? Array.IndexOf(GodotDesignerControlCatalog.CommonTargets, entry.Target) + 1 : 0;
+            _entryTargetPresetOption.Select(presetTargetIdx >= 0 ? presetTargetIdx : 0);
+
+            var hasSpec = GodotDesignerControlCatalog.TryGet(entry.ControlType, out var spec);
+            var child = entry.Kind == GodotDesignerBindingKind.Component;
+            var isData = entry.Kind == GodotDesignerBindingKind.Data;
+            var isCmd = entry.Kind == GodotDesignerBindingKind.Command;
+            _entryKindOption.SetItemDisabled(0, false);
+            _entryKindOption.SetItemDisabled(1, !hasSpec || !spec.SupportsCommand);
+            _entryKindOption.SetItemDisabled(2, !child);
+            _entryKindOption.Select((int)entry.Kind);
+            _entryMemberEdit.Editable = !child;
+            _entryTargetEdit.Editable = isData;
+            _entryTargetPresetOption.Disabled = !isData;
+
+            _existingMemberOption.Clear();
+            if (_indexedView != _config.Namespace + "." + _config.ViewName)
+            {
+                _viewMembers.Clear();
+                _viewMethods.Clear();
+                _windowMethods.Clear();
+                _notifyPropertySources.Clear();
+            }
+            _existingMemberOption.AddItem("(校验或刷新后复用已有成员)");
+            var candidates = _viewMembers.Where(pair => isCmd
+                ? pair.Value.Command
+                : !pair.Value.Command && (entry.Mode != GodotDesignerBindMode.TwoWay || pair.Value.Writable))
+                .Select(pair => pair.Key);
+            foreach (var name in _config.Bindings
+                .Where(b => b.Kind == entry.Kind && !string.IsNullOrWhiteSpace(b.MemberName))
+                .Select(b => b.MemberName.Trim()).Concat(candidates).Distinct(StringComparer.Ordinal)
+                .OrderBy(n => n, StringComparer.Ordinal))
+                _existingMemberOption.AddItem(name);
+            _existingMemberOption.Disabled = child || _existingMemberOption.ItemCount <= 1;
+
+            _entryDataTypeEdit.Text = entry.DataType;
+            _entryDataTypeEdit.Editable = isData;
+            var typePreset = Array.IndexOf(DataTypes, entry.DataType);
+            _entryDataTypeOption.Select(entry.DataType == "bool?" ? DataTypes.Length + 1 : typePreset >= 0 ? typePreset + 1 : 0);
+            _entryDataTypeOption.Disabled = !isData;
+
+            _entryModeOption.Select(entry.Mode == GodotDesignerBindMode.TwoWay ? 1 : 0);
+            var canTwoWay = isData && hasSpec && spec.SupportsTwoWay &&
+                (!entry.HasExplicitTarget || string.Equals(entry.Target!.Trim(), spec.DefaultTarget, StringComparison.Ordinal));
+            _entryModeOption.SetItemDisabled(1, !canTwoWay);
+            _entryModeOption.Disabled = !isData;
+
+            _refreshHintLabel.Visible = false;
+            if (isData && _viewMembers.TryGetValue(entry.MemberName.Trim(), out var memberInfo) &&
+                memberInfo.Observability == ViewDeclarations.ObservabilityKind.Unobservable)
+            {
+                _refreshHintLabel.Visible = true;
+                _refreshHintLabel.Text = GodotDesignerControlCatalog.FormatUnobservableHint(entry.MemberName.Trim(), _notifyPropertySources);
+                _refreshHintLabel.AddThemeColorOverride("font_color", GetEditorColor("warning_color", new Color(1f, 0.85f, 0.4f)));
+            }
+
+            _transformPanel.Visible = isData;
+            _entryFormatEdit.Text = entry.Format ?? string.Empty;
+            _entryInvertCheck.ButtonPressed = entry.Invert;
+            WriteConstant(_entryTrueKindOption, _entryTrueValueEdit, entry.TrueValue);
+            WriteConstant(_entryFalseKindOption, _entryFalseValueEdit, entry.FalseValue);
+            WriteConstant(_entryDefaultKindOption, _entryDefaultValueEdit, entry.DefaultValue);
+            _entryMapEdit.Text = FormatMapText(entry.Map);
+            _entryConverterEdit.Text = entry.Converter ?? string.Empty;
+            _entryConvertBackEdit.Text = entry.ConvertBack ?? string.Empty;
+            _entryConverterTypeEdit.Text = entry.ConverterType ?? string.Empty;
+
+            _localConverterOption.Clear();
+            _localConverterOption.AddItem("(选择窗口方法)");
+            foreach (var pair in _windowMethods.Where(p => p.Value.Any(s => GodotDesignerControlCatalog.IsUsableConverterMethod(s, requireStatic: false)))
+                         .OrderBy(p => p.Key, StringComparer.Ordinal))
+                _localConverterOption.AddItem(pair.Key);
+            _localConverterOption.Disabled = !isData || _localConverterOption.ItemCount <= 1;
+
+            _commandPanel.Visible = isCmd;
+            _entryAsyncCheck.ButtonPressed = entry.IsAsync;
+            _entryAllowConcurrentCheck.ButtonPressed = entry.AllowConcurrentExecutions;
+            _entryCancelOnCloseCheck.ButtonPressed = entry.CancelOnClose;
+            _entryCommandParamEdit.Text = entry.CommandParameterType ?? string.Empty;
+            _entryCommandParamEdit.Editable = isCmd && hasSpec && GodotDesignerControlCatalog.SupportsCommandEventValue(spec);
+            _entryCanExecuteEdit.Text = entry.CanExecute ?? string.Empty;
+            _entryCanExecuteDepsEdit.Text = entry.CanExecuteDependsOn != null ? string.Join(", ", entry.CanExecuteDependsOn) : string.Empty;
+
+            _canExecuteOption.Clear();
+            _canExecuteOption.AddItem("(选择 View bool 方法)");
+            foreach (var pair in _viewMethods.Where(p => p.Value.Any(GodotDesignerControlCatalog.IsUsableCanExecuteMethod))
+                         .OrderBy(p => p.Key, StringComparer.Ordinal))
+                _canExecuteOption.AddItem(pair.Key);
+            _canExecuteOption.Disabled = !isCmd || _canExecuteOption.ItemCount <= 1;
         }
-
-        var entry = _config.Bindings[_selectedIndex];
-        _editorEmptyLabel.Visible = false;
-        _editorPanel.Visible = true;
-
-        var exists = _windowRoot != null && GodotObject.IsInstanceValid(_windowRoot) && _windowRoot.GetNodeOrNull(entry.NodePath) != null;
-        _entryNodeLabel.Text = exists ? entry.NodePath : $"{entry.NodePath} (缺失)";
-        _entryControlTypeLabel.Text = entry.ControlType;
-        _entryFieldEdit.Text = entry.FieldName;
-        _entryMemberEdit.Text = entry.MemberName;
-        _entryFormatEdit.Text = entry.Format ?? string.Empty;
-
-        var hasSpec = GodotDesignerControlCatalog.TryGet(entry.ControlType, out var spec);
-        _entryKindOption.SetItemDisabled(0, hasSpec && !spec.SupportsData);
-        _entryKindOption.SetItemDisabled(1, hasSpec && !spec.SupportsCommand);
-        var child = entry.Kind == GodotDesignerBindingKind.Component;
-        _entryKindOption.SetItemDisabled(2, !child);
-        _entryKindOption.Select((int)entry.Kind);
-        _entryMemberEdit.Editable = !child;
-
-        _existingMemberOption.Clear();
-        if (_indexedView != _config.Namespace + "." + _config.ViewName) _viewMembers.Clear();
-        _existingMemberOption.AddItem("(校验或刷新后复用已有成员)");
-        var candidates = _viewMembers.Where(pair => entry.Kind == GodotDesignerBindingKind.Command
-            ? pair.Value.Command
-            : !pair.Value.Command && GodotDesignerControlCatalog.IsSupportedDataType(pair.Value.Type)
-                && (entry.Mode != GodotDesignerBindMode.TwoWay || pair.Value.Writable))
-            .Select(pair => pair.Key);
-        foreach (var name in _config.Bindings
-            .Where(b => b.Kind == entry.Kind && !string.IsNullOrWhiteSpace(b.MemberName))
-            .Select(b => b.MemberName.Trim()).Concat(candidates).Distinct(StringComparer.Ordinal)
-            .OrderBy(n => n, StringComparer.Ordinal))
-            _existingMemberOption.AddItem(name);
-        _existingMemberOption.Disabled = child || _existingMemberOption.ItemCount <= 1;
-
-        var isData = entry.Kind == GodotDesignerBindingKind.Data;
-        var typeIndex = Array.IndexOf(DataTypes, entry.DataType);
-        _entryDataTypeOption.Select(typeIndex >= 0 ? typeIndex : 0);
-        _entryDataTypeOption.Disabled = !isData;
-        if (hasSpec && isData)
+        finally
         {
-            for (var i = 0; i < DataTypes.Length; i++)
-                _entryDataTypeOption.SetItemDisabled(i, Array.IndexOf(spec.SupportedDataTypes, DataTypes[i]) < 0);
+            _updatingUi = prevUpdating;
         }
-
-        _entryModeOption.Select(entry.Mode == GodotDesignerBindMode.TwoWay ? 1 : 0);
-        _entryModeOption.SetItemDisabled(1, !isData || (hasSpec && !spec.SupportsTwoWay));
-        _entryModeOption.Disabled = !isData;
-        _entryFormatEdit.Editable = isData;
     }
 
     private void RefreshEventTab()

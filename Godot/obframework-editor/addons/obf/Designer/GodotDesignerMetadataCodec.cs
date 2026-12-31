@@ -2,6 +2,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -79,13 +80,8 @@ namespace ObFramework.GodotEditor.Designer
                         error = "绑定配置包含空条目。";
                         return false;
                     }
-                    entry.NodePath ??= string.Empty;
-                    entry.ControlType ??= string.Empty;
-                    entry.FieldName ??= string.Empty;
-                    entry.MemberName ??= string.Empty;
-                    entry.DataType ??= "string";
-                    if (string.IsNullOrEmpty(entry.Format))
-                        entry.Format = null;
+                    if (!NormalizeEntry(entry, out error))
+                        return false;
                 }
 
                 config = parsed;
@@ -96,6 +92,46 @@ namespace ObFramework.GodotEditor.Designer
                 error = $"绑定配置元数据 JSON 无效: {ex.Message}";
                 return false;
             }
+        }
+
+        private static bool NormalizeEntry(GodotDesignerBindingEntry entry, out string? error)
+        {
+            error = null;
+            entry.NodePath ??= string.Empty;
+            entry.ControlType ??= string.Empty;
+            entry.FieldName ??= string.Empty;
+            entry.MemberName ??= string.Empty;
+            entry.DataType ??= "string";
+            entry.Target = EmptyToNull(entry.Target);
+            entry.Format = string.IsNullOrEmpty(entry.Format) ? null : entry.Format;
+            entry.Converter = EmptyToNull(entry.Converter);
+            entry.ConvertBack = EmptyToNull(entry.ConvertBack);
+            entry.ConverterType = EmptyToNull(entry.ConverterType);
+            entry.CommandParameterType = EmptyToNull(entry.CommandParameterType);
+            entry.CanExecute = EmptyToNull(entry.CanExecute);
+
+            if (entry.Map != null)
+            {
+                if (entry.Map.Any(item => item == null || item.Value == null))
+                {
+                    error = $"节点 '{entry.NodePath}' 的 Map 包含空条目。";
+                    return false;
+                }
+                if (entry.Map.Count == 0)
+                    entry.Map = null;
+            }
+
+            if (entry.CanExecuteDependsOn != null)
+            {
+                if (entry.CanExecuteDependsOn.Any(item => item == null))
+                {
+                    error = $"节点 '{entry.NodePath}' 的 CanExecuteDependsOn 包含空条目。";
+                    return false;
+                }
+                entry.CanExecuteDependsOn = NormalizeDistinctList(entry.CanExecuteDependsOn);
+            }
+
+            return true;
         }
 
         public static GodotDesignerConfig Clone(GodotDesignerConfig source)
@@ -119,20 +155,57 @@ namespace ObFramework.GodotEditor.Designer
                 {
                     if (entry == null)
                         continue;
-                    copy.Bindings.Add(new GodotDesignerBindingEntry
-                    {
-                        NodePath = entry.NodePath ?? string.Empty,
-                        ControlType = entry.ControlType ?? string.Empty,
-                        FieldName = entry.FieldName ?? string.Empty,
-                        Kind = entry.Kind,
-                        MemberName = entry.MemberName ?? string.Empty,
-                        DataType = entry.DataType ?? "string",
-                        Mode = entry.Mode,
-                        Format = string.IsNullOrEmpty(entry.Format) ? null : entry.Format,
-                    });
+                    copy.Bindings.Add(CloneEntry(entry));
                 }
             }
             return copy;
+        }
+
+        public static GodotDesignerBindingEntry CloneEntry(GodotDesignerBindingEntry entry) => new()
+        {
+            NodePath = entry.NodePath ?? string.Empty,
+            ControlType = entry.ControlType ?? string.Empty,
+            FieldName = entry.FieldName ?? string.Empty,
+            Kind = entry.Kind,
+            MemberName = entry.MemberName ?? string.Empty,
+            DataType = entry.DataType ?? "string",
+            Mode = entry.Mode,
+            Target = EmptyToNull(entry.Target),
+            Format = string.IsNullOrEmpty(entry.Format) ? null : entry.Format,
+            Invert = entry.Invert,
+            TrueValue = entry.TrueValue?.Clone(),
+            FalseValue = entry.FalseValue?.Clone(),
+            Map = entry.Map != null && entry.Map.Count > 0
+                ? entry.Map.Where(m => m != null).Select(m => m.Clone()).ToList()
+                : null,
+            DefaultValue = entry.DefaultValue?.Clone(),
+            Converter = EmptyToNull(entry.Converter),
+            ConvertBack = EmptyToNull(entry.ConvertBack),
+            ConverterType = EmptyToNull(entry.ConverterType),
+            IsAsync = entry.IsAsync,
+            CommandParameterType = EmptyToNull(entry.CommandParameterType),
+            AllowConcurrentExecutions = entry.AllowConcurrentExecutions,
+            CancelOnClose = entry.CancelOnClose,
+            CanExecute = EmptyToNull(entry.CanExecute),
+            CanExecuteDependsOn = NormalizeDistinctList(entry.CanExecuteDependsOn),
+        };
+
+        private static string? EmptyToNull(string? value)
+        {
+            var trimmed = value?.Trim();
+            return string.IsNullOrEmpty(trimmed) ? null : trimmed;
+        }
+
+        private static List<string>? NormalizeDistinctList(List<string>? values)
+        {
+            if (values == null || values.Count == 0)
+                return null;
+            var distinct = values
+                .Where(v => !string.IsNullOrWhiteSpace(v))
+                .Select(v => v.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            return distinct.Count == 0 ? null : distinct;
         }
     }
 }
