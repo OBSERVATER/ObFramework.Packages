@@ -503,24 +503,20 @@ public partial class ObfUiDesignerDock : EditorDock
         RefreshUi();
     }
 
-    private static void CollectWindowCandidates(Node node, List<Node> results)
+    public void RefreshFromExternalChange(Node windowRoot)
     {
-        if (!GodotObject.IsInstanceValid(node))
+        if (!GodotObject.IsInstanceValid(windowRoot))
             return;
-        if (node is Control || node.HasMeta(GodotDesignerMetadataCodec.MetadataKey))
-            results.Add(node);
-
-        void CollectNested(Node parent)
+        if (ReferenceEquals(windowRoot, _windowRoot))
         {
-            foreach (var child in parent.GetChildren())
-            {
-                if (child is Control && child.HasMeta(GodotDesignerMetadataCodec.MetadataKey))
-                    results.Add(child);
-                CollectNested(child);
-            }
+            LoadConfigFromWindowRoot();
+            RefreshDiagnostics();
+            RefreshUi();
         }
-        CollectNested(node);
     }
+
+    private static void CollectWindowCandidates(Node node, List<Node> results) =>
+        ObFramework.GodotEditor.GodotUiControlResolver.CollectWindowCandidates(node, results);
 
     private void LoadConfigFromWindowRoot()
     {
@@ -541,19 +537,7 @@ public partial class ObfUiDesignerDock : EditorDock
         }
 
         // Seed sensible defaults from the chosen root node name without writing anything until edited/saved.
-        var stem = EditorNaming.ToPascalCase(_windowRoot.Name.ToString());
-        if (string.IsNullOrEmpty(stem))
-            stem = "New";
-        if (stem.EndsWith("Window", StringComparison.Ordinal) && stem.Length > "Window".Length)
-            stem = stem.Substring(0, stem.Length - "Window".Length);
-        _config.ViewName = stem + "View";
-        _config.WindowName = stem + "Window";
-        _config.ContractName = EditorNaming.DefaultContractName(_config.ViewName);
-        if (!string.IsNullOrEmpty(_sceneFilePath) && _sceneFilePath.StartsWith("res://", StringComparison.Ordinal))
-        {
-            var dir = Path.GetDirectoryName(_sceneFilePath.Substring(6))?.Replace('\\', '/') ?? string.Empty;
-            _config.ScriptDirectory = string.IsNullOrEmpty(dir) ? "UI" : dir;
-        }
+        _config = GodotDesignerBridge.SeedDefaults(_windowRoot.Name.ToString(), _sceneFilePath);
     }
 
     private void OnWindowSelected(long index)
@@ -1033,23 +1017,8 @@ public partial class ObfUiDesignerDock : EditorDock
         EditorInterface.Singleton.MarkSceneAsUnsaved();
     }
 
-    private Dictionary<string, GodotDesignerSceneNodeInfo> CollectSceneNodeSnapshot(GodotDesignerConfig config)
-    {
-        var map = new Dictionary<string, GodotDesignerSceneNodeInfo>(StringComparer.Ordinal);
-        if (_windowRoot == null || !GodotObject.IsInstanceValid(_windowRoot))
-            return map;
-        foreach (var binding in config.Bindings)
-        {
-            var path = binding.NodePath.Trim();
-            if (path.Length == 0 || map.ContainsKey(path))
-                continue;
-            var child = _windowRoot.GetNodeOrNull(path);
-            if (child == null || !_windowRoot.IsAncestorOf(child) || _windowRoot.GetPathTo(child).ToString() != path)
-                continue;
-            map.Add(path, new GodotDesignerSceneNodeInfo(path, ResolveSupportedControlType(child) ?? child.GetClass()));
-        }
-        return map;
-    }
+    private Dictionary<string, GodotDesignerSceneNodeInfo> CollectSceneNodeSnapshot(GodotDesignerConfig config) =>
+        ObFramework.GodotEditor.GodotUiControlResolver.CollectSnapshot(_windowRoot, config);
 
     private void RefreshDiagnostics()
     {
@@ -1340,22 +1309,8 @@ public partial class ObfUiDesignerDock : EditorDock
         return result;
     }
 
-    private static string? ResolveSupportedControlType(Node node) => node switch
-    {
-        Control when node.HasMeta(GodotDesignerMetadataCodec.MetadataKey) &&
-            GodotDesignerMetadataCodec.TryDeserialize(node.GetMeta(GodotDesignerMetadataCodec.MetadataKey).AsString(),
-                out var config, out _) && config.IsComponent => "AUIComponent",
-        HSlider => "HSlider",
-        VSlider => "VSlider",
-        RichTextLabel => "RichTextLabel",
-        Label => "Label",
-        LineEdit => "LineEdit",
-        TextEdit => "TextEdit",
-        CheckBox => "CheckBox",
-        CheckButton => "CheckButton",
-        Button => "Button",
-        _ => null,
-    };
+    private static string? ResolveSupportedControlType(Node node) =>
+        ObFramework.GodotEditor.GodotUiControlResolver.ResolveSupportedControlType(node);
 
     private Color GetEditorColor(string name, Color fallback)
     {

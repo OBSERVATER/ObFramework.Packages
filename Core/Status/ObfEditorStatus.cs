@@ -1,6 +1,7 @@
 #if (UNITY_EDITOR || TOOLS || OBF_CLI) && !OBF_NO_EDITOR_STATUS
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
@@ -8,6 +9,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using MessagePack;
 using Newtonsoft.Json;
 using ObFramework.Plugins.Communication;
 using ObFramework.Plugins.Communication.Editor;
@@ -63,6 +65,27 @@ namespace ObFramework.Editor.Status
             return Convert.ToBase64String(hmac.ComputeHash(stream.ToArray()));
         }
 
+        // Domain-separated length-prefixed HMAC for UI bridge requests and replies.
+        internal string SignUi(string direction, params string[] fields)
+        {
+            using var hmac = new HMACSHA256(Convert.FromBase64String(Secret));
+            using var stream = new MemoryStream();
+            using var writer = new BinaryWriter(stream, Encoding.UTF8, true);
+            writer.Write(direction);
+            writer.Write(Version);
+            writer.Write(Project);
+            writer.Write(Session);
+            writer.Write(Engine);
+            writer.Write(Port);
+            writer.Write(Pid);
+            for (int i = 0; i < fields.Length; i++)
+                writer.Write(fields[i] ?? string.Empty);
+            writer.Flush();
+            return Convert.ToBase64String(hmac.ComputeHash(stream.ToArray()));
+        }
+
+        internal static bool MatchesProof(string expected, string? actual) => Matches(expected, actual!);
+
         private static bool Matches(string expected, string actual) =>
             actual != null && actual.Length == expected.Length &&
             CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(actual));
@@ -100,6 +123,10 @@ namespace ObFramework.Editor.Status
         internal EditorInstance Instance { get; }
 
         internal EditorStatusHost(string root, string engine, Func<string> readState)
+            : this(root, engine, readState, null) { }
+
+        internal EditorStatusHost(string root, string engine, Func<string> readState,
+            Action<EditorInstance, CommunicationHandlers>? configureRoutes)
         {
             if (readState == null) throw new ArgumentNullException(nameof(readState));
             if (engine != "unity" && engine != "godot") throw new ArgumentException(nameof(engine));
@@ -116,6 +143,7 @@ namespace ObFramework.Editor.Status
                 ct.ThrowIfCancellationRequested();
                 return Task.FromResult(Instance.Respond(request, readState));
             });
+            configureRoutes?.Invoke(Instance, handlers);
             string folder = EditorInstance.DirectoryPath(root);
             _record = Path.Combine(folder, Instance.Session + ".json");
             // The successful bind owns its port. Never probe and release a candidate before binding.
@@ -163,6 +191,393 @@ namespace ObFramework.Editor.Status
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             try { _server.Dispose(); }
             finally { File.Delete(_record); }
+        }
+    }
+
+    // UI bridge DTOs and replay-protected RPC host/client live in the same file so
+    // unmodified EditorPackageInstaller disables the entire surface on no-runtime installs.
+    [MessagePackObject]
+    public sealed class UiChallengeRequest : IRequest<UiChallengeReply>
+    {
+        public const string Id = "obframework.editor.ui.ChallengeRequest";
+        [IgnoreMember] public string MessageId => Id;
+        [Key(0)] public string Project { get; set; } = string.Empty;
+        [Key(1)] public string Session { get; set; } = string.Empty;
+        [Key(2)] public int Version { get; set; }
+        [Key(3)] public string Nonce { get; set; } = string.Empty;
+        [Key(4)] public string Proof { get; set; } = string.Empty;
+    }
+
+    [MessagePackObject]
+    public sealed class UiChallengeReply : IMessage
+    {
+        public const string Id = "obframework.editor.ui.ChallengeReply";
+        [IgnoreMember] public string MessageId => Id;
+        [Key(0)] public string Project { get; set; } = string.Empty;
+        [Key(1)] public string Session { get; set; } = string.Empty;
+        [Key(2)] public int Version { get; set; }
+        [Key(3)] public string Engine { get; set; } = string.Empty;
+        [Key(4)] public string Challenge { get; set; } = string.Empty;
+        [Key(5)] public string Proof { get; set; } = string.Empty;
+    }
+
+    [MessagePackObject]
+    public sealed class UiCommandRequest : IRequest<UiCommandReply>
+    {
+        public const string Id = "obframework.editor.ui.CommandRequest";
+        [IgnoreMember] public string MessageId => Id;
+        [Key(0)] public string Project { get; set; } = string.Empty;
+        [Key(1)] public string Session { get; set; } = string.Empty;
+        [Key(2)] public int Version { get; set; }
+        [Key(3)] public string Nonce { get; set; } = string.Empty;
+        [Key(4)] public string Challenge { get; set; } = string.Empty;
+        [Key(5)] public string Action { get; set; } = string.Empty;
+        [Key(6)] public string PayloadJson { get; set; } = "{}";
+        [Key(7)] public string Proof { get; set; } = string.Empty;
+    }
+
+    [MessagePackObject]
+    public sealed class UiCommandReply : IMessage
+    {
+        public const string Id = "obframework.editor.ui.CommandReply";
+        [IgnoreMember] public string MessageId => Id;
+        [Key(0)] public string Project { get; set; } = string.Empty;
+        [Key(1)] public string Session { get; set; } = string.Empty;
+        [Key(2)] public int Version { get; set; }
+        [Key(3)] public string Engine { get; set; } = string.Empty;
+        [Key(4)] public bool Ok { get; set; }
+        [Key(5)] public string ErrorCode { get; set; } = string.Empty;
+        [Key(6)] public string PayloadJson { get; set; } = "{}";
+        [Key(7)] public string Proof { get; set; } = string.Empty;
+    }
+
+    internal readonly struct EditorUiOperationResult
+    {
+        internal EditorUiOperationResult(bool ok, string errorCode, string payloadJson)
+        {
+            Ok = ok;
+            ErrorCode = errorCode ?? string.Empty;
+            PayloadJson = string.IsNullOrEmpty(payloadJson) ? "{}" : payloadJson;
+        }
+
+        internal bool Ok { get; }
+        internal string ErrorCode { get; }
+        internal string PayloadJson { get; }
+    }
+
+    internal static class EditorUiProtocol
+    {
+        internal const int MaxPayloadChars = 1024 * 1024;
+        internal const int MaxPendingChallenges = 64;
+        internal static readonly TimeSpan DefaultChallengeTtl = TimeSpan.FromSeconds(30);
+
+        internal static bool IsValidAction(string? action) =>
+            action == "inspect" || action == "bind" || action == "generate" || action == "validate";
+
+        internal static bool IsWriteAction(string? action) =>
+            action == "bind" || action == "generate";
+
+        internal static bool IsValidToken(string? value)
+        {
+            if (value == null || value.Length != 44) return false;
+            var buffer = new byte[32];
+            return Convert.TryFromBase64String(value, buffer, out int written) && written == 32;
+        }
+
+        internal static string HashText(string? text)
+        {
+            using var sha = SHA256.Create();
+            var bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(text ?? string.Empty));
+            var chars = new char[bytes.Length * 2];
+            const string hex = "0123456789abcdef";
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                chars[i * 2] = hex[bytes[i] >> 4];
+                chars[i * 2 + 1] = hex[bytes[i] & 0xF];
+            }
+            return new string(chars);
+        }
+
+        internal static UiChallengeRequest CreateChallengeRequest(EditorInstance instance)
+        {
+            string nonce = EditorInstance.RandomValue();
+            return new UiChallengeRequest
+            {
+                Project = instance.Project,
+                Session = instance.Session,
+                Version = instance.Version,
+                Nonce = nonce,
+                Proof = instance.SignUi("ui-challenge-req", nonce)
+            };
+        }
+
+        internal static bool VerifyChallengeReply(EditorInstance instance, UiChallengeRequest request, UiChallengeReply? reply) =>
+            reply != null &&
+            reply.Version == EditorInstance.ProtocolVersion &&
+            reply.Project == instance.Project &&
+            reply.Session == instance.Session &&
+            reply.Engine == instance.Engine &&
+            IsValidToken(reply.Challenge) &&
+            EditorInstance.MatchesProof(
+                instance.SignUi("ui-challenge-rep", request.Nonce, reply.Challenge),
+                reply.Proof);
+
+        internal static UiCommandRequest CreateCommandRequest(EditorInstance instance, string action,
+            string payloadJson, string? challenge)
+        {
+            if (!IsValidAction(action)) throw new ArgumentException($"Unsupported UI action: '{action}'.", nameof(action));
+            string payload = string.IsNullOrEmpty(payloadJson) ? "{}" : payloadJson;
+            if (payload.Length > MaxPayloadChars) throw new ArgumentException("UI request payload exceeds size limit.", nameof(payloadJson));
+            string token = challenge ?? string.Empty;
+            if (IsWriteAction(action) && !IsValidToken(token))
+                throw new ArgumentException("Write action requires a server-issued challenge.", nameof(challenge));
+            string nonce = EditorInstance.RandomValue();
+            string payloadHash = HashText(payload);
+            return new UiCommandRequest
+            {
+                Project = instance.Project,
+                Session = instance.Session,
+                Version = instance.Version,
+                Nonce = nonce,
+                Challenge = token,
+                Action = action,
+                PayloadJson = payload,
+                Proof = instance.SignUi("ui-req", nonce, token, action, payloadHash)
+            };
+        }
+
+        internal static bool VerifyCommandReply(EditorInstance instance, UiCommandRequest request, UiCommandReply? reply) =>
+            reply != null &&
+            reply.Version == EditorInstance.ProtocolVersion &&
+            reply.Project == instance.Project &&
+            reply.Session == instance.Session &&
+            reply.Engine == instance.Engine &&
+            reply.ErrorCode != null &&
+            reply.PayloadJson != null &&
+            reply.PayloadJson.Length <= MaxPayloadChars &&
+            EditorInstance.MatchesProof(
+                instance.SignUi("ui-rep", request.Nonce, request.Challenge, request.Action,
+                    reply.Ok ? "1" : "0", reply.ErrorCode, HashText(reply.PayloadJson)),
+                reply.Proof);
+    }
+
+    internal sealed class EditorUiBridgeHost
+    {
+        private readonly EditorInstance _instance;
+        private readonly Func<string, string, CancellationToken, Task<EditorUiOperationResult>> _dispatch;
+        private readonly Func<DateTimeOffset> _clock;
+        private readonly TimeSpan _challengeTtl;
+        private readonly object _challengeGate = new object();
+        private readonly Dictionary<string, DateTimeOffset> _challenges = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+        private readonly Queue<string> _challengeOrder = new Queue<string>();
+
+        internal EditorUiBridgeHost(
+            EditorInstance instance,
+            Func<string, string, CancellationToken, Task<EditorUiOperationResult>> dispatch,
+            TimeSpan? challengeTtl = null,
+            Func<DateTimeOffset>? clock = null)
+        {
+            _instance = instance ?? throw new ArgumentNullException(nameof(instance));
+            _dispatch = dispatch ?? throw new ArgumentNullException(nameof(dispatch));
+            _challengeTtl = challengeTtl ?? EditorUiProtocol.DefaultChallengeTtl;
+            _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        }
+
+        internal void Attach(CommunicationHandlers handlers)
+        {
+            if (handlers == null) throw new ArgumentNullException(nameof(handlers));
+            handlers.On<UiChallengeRequest, UiChallengeReply>(UiChallengeRequest.Id, HandleChallenge);
+            handlers.On<UiCommandRequest, UiCommandReply>(UiCommandRequest.Id, HandleCommand);
+        }
+
+        private Task<UiChallengeReply> HandleChallenge(UiChallengeRequest request, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (request == null ||
+                request.Version != EditorInstance.ProtocolVersion ||
+                request.Project != _instance.Project ||
+                request.Session != _instance.Session ||
+                !EditorUiProtocol.IsValidToken(request.Nonce) ||
+                !EditorInstance.MatchesProof(_instance.SignUi("ui-challenge-req", request.Nonce), request.Proof))
+            {
+                throw new InvalidOperationException("Invalid editor UI challenge request.");
+            }
+
+            string challenge = IssueChallenge();
+            return Task.FromResult(new UiChallengeReply
+            {
+                Project = _instance.Project,
+                Session = _instance.Session,
+                Version = _instance.Version,
+                Engine = _instance.Engine,
+                Challenge = challenge,
+                Proof = _instance.SignUi("ui-challenge-rep", request.Nonce, challenge)
+            });
+        }
+
+        private async Task<UiCommandReply> HandleCommand(UiCommandRequest request, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (request == null ||
+                request.Version != EditorInstance.ProtocolVersion ||
+                request.Project != _instance.Project ||
+                request.Session != _instance.Session ||
+                !EditorUiProtocol.IsValidToken(request.Nonce) ||
+                !EditorUiProtocol.IsValidAction(request.Action) ||
+                request.Challenge == null ||
+                request.PayloadJson == null ||
+                request.PayloadJson.Length > EditorUiProtocol.MaxPayloadChars)
+            {
+                throw new InvalidOperationException("Invalid editor UI request.");
+            }
+
+            // Always verify the HMAC proof before consuming any challenge so an unauthenticated
+            // caller cannot burn a legitimate client's single-use write token.
+            string payloadHash = EditorUiProtocol.HashText(request.PayloadJson);
+            if (!EditorInstance.MatchesProof(
+                _instance.SignUi("ui-req", request.Nonce, request.Challenge, request.Action, payloadHash),
+                request.Proof))
+            {
+                throw new InvalidOperationException("Invalid editor UI request proof.");
+            }
+
+            if (EditorUiProtocol.IsWriteAction(request.Action))
+            {
+                if (!EditorUiProtocol.IsValidToken(request.Challenge) || !TryConsumeChallenge(request.Challenge))
+                {
+                    return SignReply(request, new EditorUiOperationResult(false, "replay_rejected",
+                        "{\"message\":\"Write challenge is missing, expired, or already used.\"}"));
+                }
+            }
+            else if (request.Challenge.Length != 0)
+            {
+                throw new InvalidOperationException("Read-only UI request must not carry a challenge.");
+            }
+
+            EditorUiOperationResult result;
+            try
+            {
+                result = await _dispatch(request.Action, request.PayloadJson, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                result = new EditorUiOperationResult(false, "editor_closing",
+                    "{\"message\":\"Editor is closing or reloading.\"}");
+            }
+            catch (Exception)
+            {
+                result = new EditorUiOperationResult(false, "internal_error",
+                    "{\"message\":\"Editor UI operation failed.\"}");
+            }
+
+            return SignReply(request, result);
+        }
+
+        private string IssueChallenge()
+        {
+            var now = _clock();
+            var expiresAt = now + _challengeTtl;
+            lock (_challengeGate)
+            {
+                PruneExpired(now);
+                while (_challenges.Count >= EditorUiProtocol.MaxPendingChallenges && _challengeOrder.Count > 0)
+                    _challenges.Remove(_challengeOrder.Dequeue());
+                string token;
+                do
+                {
+                    token = EditorInstance.RandomValue();
+                } while (!_challenges.TryAdd(token, expiresAt));
+                _challengeOrder.Enqueue(token);
+                return token;
+            }
+        }
+
+        private bool TryConsumeChallenge(string token)
+        {
+            var now = _clock();
+            lock (_challengeGate)
+            {
+                PruneExpired(now);
+                if (!_challenges.TryGetValue(token, out var expiresAt))
+                    return false;
+                _challenges.Remove(token);
+                return expiresAt >= now;
+            }
+        }
+
+        private void PruneExpired(DateTimeOffset now)
+        {
+            while (_challengeOrder.Count > 0)
+            {
+                var head = _challengeOrder.Peek();
+                if (!_challenges.TryGetValue(head, out var expiresAt))
+                {
+                    _challengeOrder.Dequeue();
+                    continue;
+                }
+                if (expiresAt >= now)
+                    break;
+                _challenges.Remove(head);
+                _challengeOrder.Dequeue();
+            }
+        }
+
+        private UiCommandReply SignReply(UiCommandRequest request, EditorUiOperationResult result)
+        {
+            string okFlag = result.Ok ? "1" : "0";
+            string errorCode = result.Ok ? string.Empty : result.ErrorCode;
+            string payloadJson = result.PayloadJson.Length <= EditorUiProtocol.MaxPayloadChars
+                ? result.PayloadJson
+                : "{\"message\":\"Editor response exceeded size limit.\"}";
+            if (result.PayloadJson.Length > EditorUiProtocol.MaxPayloadChars)
+            {
+                okFlag = "0";
+                errorCode = "internal_error";
+            }
+
+            return new UiCommandReply
+            {
+                Project = _instance.Project,
+                Session = _instance.Session,
+                Version = _instance.Version,
+                Engine = _instance.Engine,
+                Ok = okFlag == "1",
+                ErrorCode = errorCode,
+                PayloadJson = payloadJson,
+                Proof = _instance.SignUi("ui-rep", request.Nonce, request.Challenge, request.Action,
+                    okFlag, errorCode, EditorUiProtocol.HashText(payloadJson))
+            };
+        }
+    }
+
+    internal sealed class EditorUiBridgeClient
+    {
+        private readonly EditorInstance _instance;
+        private readonly CommunicationConnection _connection;
+
+        internal EditorUiBridgeClient(EditorInstance instance, CommunicationConnection connection)
+        {
+            _instance = instance ?? throw new ArgumentNullException(nameof(instance));
+            _connection = connection ?? throw new ArgumentNullException(nameof(connection));
+        }
+
+        internal async Task<string> RequestChallengeAsync(CancellationToken ct = default)
+        {
+            var req = EditorUiProtocol.CreateChallengeRequest(_instance);
+            var reply = await _connection.Call<UiChallengeRequest, UiChallengeReply>(req, ct).ConfigureAwait(false);
+            if (!EditorUiProtocol.VerifyChallengeReply(_instance, req, reply))
+                throw new InvalidOperationException("Editor UI challenge reply verification failed.");
+            return reply.Challenge;
+        }
+
+        internal async Task<UiCommandReply> SendAsync(string action, string payloadJson,
+            string? challenge = null, CancellationToken ct = default)
+        {
+            var req = EditorUiProtocol.CreateCommandRequest(_instance, action, payloadJson, challenge);
+            var reply = await _connection.Call<UiCommandRequest, UiCommandReply>(req, ct).ConfigureAwait(false);
+            if (!EditorUiProtocol.VerifyCommandReply(_instance, req, reply))
+                throw new InvalidOperationException("Editor UI reply verification failed.");
+            return reply;
         }
     }
 }

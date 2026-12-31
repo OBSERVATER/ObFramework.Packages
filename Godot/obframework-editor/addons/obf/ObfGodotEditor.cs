@@ -3,10 +3,14 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using Godot;
 using ObFramework.Editor.Core;
+using ObFramework.GodotEditor.Designer;
 
 [Tool]
 public partial class ObfGodotEditor : EditorPlugin, ISerializationListener
@@ -75,10 +79,16 @@ public partial class ObfGodotEditor : EditorPlugin, ISerializationListener
 
 #if !OBF_NO_EDITOR_STATUS
     private ObFramework.Editor.Status.EditorStatusHost? _status;
+    private ObfGodotUiBridge? _uiBridge;
+    private ObFramework.Editor.Status.EditorUiBridgeHost? _uiBridgeHost;
     private volatile string _state = "idle";
 
-    // Read engine APIs on the editor thread only. The RPC worker sees an immutable snapshot.
-    public override void _Process(double delta) => UpdateStatus();
+    // Read engine APIs and run UI bridge mutations on the editor thread only.
+    public override void _Process(double delta)
+    {
+        UpdateStatus();
+        _uiBridge?.DrainQueue();
+    }
 
     private void UpdateStatus() => _state = EditorInterface.Singleton.IsPlayingScene() ? "playing" : "idle";
 
@@ -88,18 +98,370 @@ public partial class ObfGodotEditor : EditorPlugin, ISerializationListener
         try
         {
             UpdateStatus();
+            var root = ProjectSettings.GlobalizePath("res://");
+            _uiBridge = new ObfGodotUiBridge(() => _designerDock, () => root);
             _status = new ObFramework.Editor.Status.EditorStatusHost(
-                ProjectSettings.GlobalizePath("res://"), "godot", () => _state);
+                root, "godot", () => _state,
+                (instance, handlers) =>
+                {
+                    _uiBridgeHost = new ObFramework.Editor.Status.EditorUiBridgeHost(instance, _uiBridge.Enqueue);
+                    _uiBridgeHost.Attach(handlers);
+                });
         }
-        catch (Exception error) { GD.PushWarning("OBF editor status unavailable (" + error.GetType().Name + ")."); }
+        catch (Exception error)
+        {
+            StopStatus();
+            GD.PushWarning("OBF editor status unavailable (" + error.GetType().Name + ").");
+        }
     }
 
     private void StopStatus()
     {
+        var bridge = _uiBridge;
+        _uiBridge = null;
+        _uiBridgeHost = null;
+        bridge?.Stop();
         var status = _status;
         _status = null;
         try { status?.Dispose(); }
         catch (Exception error) { GD.PushWarning("OBF editor status cleanup failed (" + error.GetType().Name + ")."); }
+    }
+
+    private sealed class ObfGodotUiBridge
+    {
+        private sealed class PendingWork
+        {
+            public PendingWork(string action, string payloadJson, CancellationToken ct,
+                TaskCompletionSource<ObFramework.Editor.Status.EditorUiOperationResult> completion)
+            {
+                Action = action;
+                PayloadJson = payloadJson;
+                Ct = ct;
+                Completion = completion;
+            }
+
+            public string Action { get; }
+            public string PayloadJson { get; }
+            public CancellationToken Ct { get; }
+            public TaskCompletionSource<ObFramework.Editor.Status.EditorUiOperationResult> Completion { get; }
+        }
+
+        private sealed class GodotScenePort : IGodotUiScenePort
+        {
+            private readonly Func<ObfUiDesignerDock?> _getDock;
+            private readonly Func<string> _getProjectRoot;
+
+            public GodotScenePort(Func<ObfUiDesignerDock?> getDock, Func<string> getProjectRoot)
+            {
+                _getDock = getDock;
+                _getProjectRoot = getProjectRoot;
+            }
+
+            public string ProjectRoot => _getProjectRoot();
+
+            public bool TryResolveTarget(string? scenePath, string? windowPath, bool allowOpen,
+                out GodotUiTarget? target, out string errorCode, out string message)
+            {
+                target = null;
+                errorCode = string.Empty;
+                message = string.Empty;
+
+                var sceneRoot = EditorInterface.Singleton.GetEditedSceneRoot();
+                if (!string.IsNullOrWhiteSpace(scenePath))
+                {
+                    var normalized = scenePath!.Trim().Replace('\\', '/');
+                    if (!normalized.StartsWith("res://", StringComparison.Ordinal) ||
+                        !normalized.EndsWith(".tscn", StringComparison.OrdinalIgnoreCase) ||
+                        !UISetupPaths.TryNormalizeModuleRelative(normalized.Substring(6), "scene path", out var relativeScene, out _) ||
+                        relativeScene.Contains(':'))
+                    {
+                        errorCode = "invalid_request";
+                        message = $"Invalid scene path '{scenePath}'. Expected a safe res://*.tscn path.";
+                        return false;
+                    }
+                    normalized = "res://" + relativeScene;
+                    var projectRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(ProjectRoot));
+                    var diskPath = Path.GetFullPath(ProjectSettings.GlobalizePath(normalized));
+                    if (!IsPathWithinRoot(projectRoot, diskPath) || HasReparsePointBetween(projectRoot, diskPath))
+                    {
+                        errorCode = "invalid_request";
+                        message = $"Scene path '{normalized}' escapes the project directory.";
+                        return false;
+                    }
+                    if (!File.Exists(diskPath))
+                    {
+                        errorCode = "missing_scene";
+                        message = $"Scene file does not exist: '{normalized}'.";
+                        return false;
+                    }
+                    var activePath = sceneRoot != null && GodotObject.IsInstanceValid(sceneRoot)
+                        ? sceneRoot.SceneFilePath ?? string.Empty
+                        : string.Empty;
+                    if (!string.Equals(activePath, normalized, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!allowOpen)
+                        {
+                            errorCode = "scene_not_open";
+                            message = $"Scene '{normalized}' is not the active edited scene. Open it in Godot or set \"openScene\": true in --spec.";
+                            return false;
+                        }
+                        EditorInterface.Singleton.OpenSceneFromPath(normalized);
+                        sceneRoot = EditorInterface.Singleton.GetEditedSceneRoot();
+                        activePath = sceneRoot != null && GodotObject.IsInstanceValid(sceneRoot)
+                            ? sceneRoot.SceneFilePath ?? string.Empty
+                            : string.Empty;
+                        if (!string.Equals(activePath, normalized, StringComparison.OrdinalIgnoreCase))
+                        {
+                            errorCode = "missing_scene";
+                            message = $"Failed to open scene '{normalized}' in the Godot editor.";
+                            return false;
+                        }
+                    }
+                }
+
+                if (sceneRoot == null || !GodotObject.IsInstanceValid(sceneRoot))
+                {
+                    errorCode = "no_open_scene";
+                    message = "No scene is currently open in the Godot editor.";
+                    return false;
+                }
+
+                Node? windowNode;
+                if (!string.IsNullOrWhiteSpace(windowPath))
+                {
+                    var wp = windowPath!.Trim();
+                    windowNode = wp == "." ? sceneRoot : sceneRoot.GetNodeOrNull(wp);
+                    if (windowNode == null || !GodotObject.IsInstanceValid(windowNode) ||
+                        (windowNode != sceneRoot && !sceneRoot.IsAncestorOf(windowNode)) ||
+                        (windowNode is not Control && !windowNode.HasMeta(GodotDesignerMetadataCodec.MetadataKey)))
+                    {
+                        errorCode = "missing_window";
+                        message = $"Window/component node '{wp}' was not found or is not a Control node.";
+                        return false;
+                    }
+                }
+                else
+                {
+                    var candidates = new List<Node>();
+                    ObFramework.GodotEditor.GodotUiControlResolver.CollectWindowCandidates(sceneRoot, candidates);
+                    windowNode = candidates.FirstOrDefault(n => n.HasMeta(GodotDesignerMetadataCodec.MetadataKey))
+                        ?? candidates.FirstOrDefault();
+                    if (windowNode == null || !GodotObject.IsInstanceValid(windowNode))
+                    {
+                        errorCode = "missing_window";
+                        message = "Active scene contains no Control window/component candidate.";
+                        return false;
+                    }
+                }
+
+                var rawMeta = windowNode.HasMeta(GodotDesignerMetadataCodec.MetadataKey)
+                    ? windowNode.GetMeta(GodotDesignerMetadataCodec.MetadataKey).AsString()
+                    : null;
+                var relWindow = windowNode == sceneRoot ? "." : sceneRoot.GetPathTo(windowNode).ToString();
+                var allNodes = ObFramework.GodotEditor.GodotUiControlResolver.CollectAllSupportedNodes(windowNode);
+                target = new GodotUiTarget(
+                    sceneRoot.SceneFilePath ?? string.Empty,
+                    relWindow,
+                    windowNode.Name.ToString(),
+                    rawMeta,
+                    allNodes,
+                    cfg => ObFramework.GodotEditor.GodotUiControlResolver.CollectSnapshot(windowNode, cfg),
+                    windowNode);
+                return true;
+            }
+
+            public bool TrySaveMetadata(GodotUiTarget target, string json, bool saveScene,
+                out string errorCode, out string message)
+            {
+                errorCode = string.Empty;
+                message = string.Empty;
+                if (target.NativeHandle is not Node node || !GodotObject.IsInstanceValid(node))
+                {
+                    errorCode = "missing_window";
+                    message = "Target window node is no longer valid.";
+                    return false;
+                }
+
+                bool hadBefore = node.HasMeta(GodotDesignerMetadataCodec.MetadataKey);
+                Variant before = hadBefore ? node.GetMeta(GodotDesignerMetadataCodec.MetadataKey) : default;
+
+                try
+                {
+                    node.SetMeta(GodotDesignerMetadataCodec.MetadataKey, json);
+                    if (saveScene)
+                    {
+                        var err = EditorInterface.Singleton.SaveScene();
+                        if (err != Error.Ok)
+                        {
+                            RestoreMeta(node, hadBefore, before);
+                            errorCode = "io_error";
+                            message = $"Failed to save scene metadata (Godot error: {err}). Original metadata restored.";
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        EditorInterface.Singleton.MarkSceneAsUnsaved();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    RestoreMeta(node, hadBefore, before);
+                    errorCode = "io_error";
+                    message = $"Failed to update scene metadata: {ex.Message}";
+                    return false;
+                }
+
+                // Refresh UI outside the rollback block so a dock refresh error cannot revert a saved scene.
+                try { _getDock()?.RefreshFromExternalChange(node); }
+                catch (Exception ex) { GD.PushWarning($"OBF UI dock refresh failed ({ex.GetType().Name})."); }
+                return true;
+            }
+
+            private static bool IsPathWithinRoot(string root, string candidate)
+            {
+                var comparison = Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                var prefix = root.EndsWith(Path.DirectorySeparatorChar) || root.EndsWith(Path.AltDirectorySeparatorChar)
+                    ? root
+                    : root + Path.DirectorySeparatorChar;
+                return candidate.StartsWith(prefix, comparison);
+            }
+
+            private static bool HasReparsePointBetween(string root, string path)
+            {
+                var comparison = Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                for (var current = path; !string.IsNullOrEmpty(current) && !string.Equals(current, root, comparison);
+                    current = Path.GetDirectoryName(current))
+                {
+                    try
+                    {
+                        if (File.Exists(current) || Directory.Exists(current))
+                        {
+                            if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                                return true;
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            public void NotifyGenerated(GodotUiTarget target, bool anyModified)
+            {
+                if (anyModified)
+                    EditorInterface.Singleton.GetResourceFilesystem().Scan();
+                if (target.NativeHandle is Node node && GodotObject.IsInstanceValid(node))
+                    _getDock()?.RefreshFromExternalChange(node);
+            }
+
+            private static void RestoreMeta(Node node, bool hadBefore, Variant before)
+            {
+                if (!GodotObject.IsInstanceValid(node))
+                    return;
+                if (hadBefore)
+                    node.SetMeta(GodotDesignerMetadataCodec.MetadataKey, before);
+                else if (node.HasMeta(GodotDesignerMetadataCodec.MetadataKey))
+                    node.RemoveMeta(GodotDesignerMetadataCodec.MetadataKey);
+            }
+        }
+
+        private readonly object _gate = new object();
+        private readonly Queue<PendingWork> _queue = new Queue<PendingWork>();
+        private readonly GodotScenePort _scenePort;
+        private readonly Callable _drainCallable;
+        private volatile bool _accepting = true;
+
+        public ObfGodotUiBridge(Func<ObfUiDesignerDock?> getDock, Func<string> getProjectRoot)
+        {
+            _scenePort = new GodotScenePort(getDock, getProjectRoot);
+            _drainCallable = Callable.From(DrainQueue);
+        }
+
+        public Task<ObFramework.Editor.Status.EditorUiOperationResult> Enqueue(
+            string action, string payloadJson, CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested)
+                return Task.FromResult(new ObFramework.Editor.Status.EditorUiOperationResult(false, "editor_closing",
+                    "{\"message\":\"Editor is closing or reloading.\"}"));
+
+            var tcs = new TaskCompletionSource<ObFramework.Editor.Status.EditorUiOperationResult>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_gate)
+            {
+                if (!_accepting)
+                    return Task.FromResult(new ObFramework.Editor.Status.EditorUiOperationResult(false, "editor_closing",
+                        "{\"message\":\"Editor is closing or reloading.\"}"));
+                _queue.Enqueue(new PendingWork(action, payloadJson, ct, tcs));
+            }
+
+            try { _drainCallable.CallDeferred(); }
+            catch (ObjectDisposedException) { }
+            return tcs.Task;
+        }
+
+        public void DrainQueue()
+        {
+            List<PendingWork>? batch = null;
+            lock (_gate)
+            {
+                if (!_accepting || _queue.Count == 0)
+                    return;
+                batch = new List<PendingWork>(_queue.Count);
+                while (_queue.Count > 0)
+                    batch.Add(_queue.Dequeue());
+            }
+
+            foreach (var item in batch)
+            {
+                if (!_accepting)
+                {
+                    item.Completion.TrySetResult(new ObFramework.Editor.Status.EditorUiOperationResult(false, "editor_closing",
+                        "{\"message\":\"Editor is closing or reloading.\"}"));
+                    continue;
+                }
+                if (item.Ct.IsCancellationRequested)
+                {
+                    item.Completion.TrySetCanceled(item.Ct);
+                    continue;
+                }
+                try
+                {
+                    var outcome = GodotDesignerBridge.Handle(item.Action, item.PayloadJson, _scenePort);
+                    item.Completion.TrySetResult(
+                        new ObFramework.Editor.Status.EditorUiOperationResult(outcome.Ok, outcome.ErrorCode, outcome.PayloadJson));
+                }
+                catch (Exception)
+                {
+                    item.Completion.TrySetResult(
+                        new ObFramework.Editor.Status.EditorUiOperationResult(false, "internal_error",
+                            "{\"message\":\"Editor UI operation failed.\"}"));
+                }
+            }
+        }
+
+        public void Stop()
+        {
+            List<PendingWork>? pending = null;
+            lock (_gate)
+            {
+                _accepting = false;
+                if (_queue.Count > 0)
+                {
+                    pending = new List<PendingWork>(_queue.Count);
+                    while (_queue.Count > 0)
+                        pending.Add(_queue.Dequeue());
+                }
+            }
+
+            if (pending == null)
+                return;
+            foreach (var item in pending)
+                item.Completion.TrySetResult(new ObFramework.Editor.Status.EditorUiOperationResult(false, "editor_closing",
+                    "{\"message\":\"Editor is closing or reloading.\"}"));
+        }
     }
 #endif
 

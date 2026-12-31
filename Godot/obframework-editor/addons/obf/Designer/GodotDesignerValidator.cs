@@ -125,6 +125,13 @@ namespace ObFramework.GodotEditor.Designer
                 else
                     seenFields.Add(fieldName, nodePath);
 
+                if (!Enum.IsDefined(typeof(GodotDesignerBindingKind), entry.Kind) ||
+                    !Enum.IsDefined(typeof(GodotDesignerBindMode), entry.Mode))
+                {
+                    diagnostics.Add(Error("OBFD122", $"节点 '{nodePath}' 的绑定类型或模式无效。", nodePath));
+                    continue;
+                }
+
                 if (entry.Kind == GodotDesignerBindingKind.Component || entry.ControlType == "AUIComponent")
                 {
                     if (entry.Kind != GodotDesignerBindingKind.Component || entry.ControlType != "AUIComponent" ||

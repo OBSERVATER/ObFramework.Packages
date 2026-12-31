@@ -382,4 +382,176 @@ finally
     project.Delete(recursive: true);
 }
 
+// --- Godot Designer Bridge (CLI shared contract) smoke checks ---
+{
+    var bridgeProject = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, "obf-bridge-" + Guid.NewGuid().ToString("N")));
+    try
+    {
+        var port = new SmokeScenePort(bridgeProject.FullName, "res://UI/Bag/BagWindow.tscn", "BagWindow",
+            new Dictionary<string, GodotDesignerSceneNodeInfo>(StringComparer.Ordinal)
+            {
+                ["VBox/TitleLabel"] = new("VBox/TitleLabel", "Label"),
+                ["VBox/NameInput"] = new("VBox/NameInput", "LineEdit"),
+                ["VBox/SaveButton"] = new("VBox/SaveButton", "Button"),
+            });
+
+        // Validate/generate before metadata exists must fail cleanly.
+        var missingMeta = GodotDesignerBridge.Handle("validate", "{}", port);
+        Check(!missingMeta.Ok && missingMeta.ErrorCode == "missing_metadata", "Validate without metadata must fail.");
+        var missingGen = GodotDesignerBridge.Handle("generate", "{}", port);
+        Check(!missingGen.Ok && missingGen.ErrorCode == "missing_metadata", "Generate without metadata must fail.");
+
+        // Inspect seeds defaults without writing metadata.
+        var insp1 = GodotDesignerBridge.Handle("inspect", "{}", port);
+        Check(insp1.Ok && port.RawMetadata == null, "Inspect must succeed without writing metadata.");
+        using var inspDoc1 = System.Text.Json.JsonDocument.Parse(insp1.PayloadJson);
+        Check(!inspDoc1.RootElement.GetProperty("hasMetadata").GetBoolean()
+            && inspDoc1.RootElement.GetProperty("configHash").GetString() == ""
+            && inspDoc1.RootElement.GetProperty("nodes").GetArrayLength() == 3, "Inspect payload mismatch.");
+
+        // Invalid bind must fail and leave metadata untouched.
+        var badBind = GodotDesignerBridge.Handle("bind",
+            """{"expectedConfigHash":"","operations":[{"op":"add","nodePath":"VBox/TitleLabel","memberName":"Title","mode":"TwoWay"}]}""",
+            port);
+        Check(!badBind.Ok && badBind.ErrorCode == "validation_failed" && port.RawMetadata == null,
+            "Invalid Label TwoWay bind must leave original metadata untouched.");
+
+        // Valid dry-run validates and computes hash without persisting.
+        var dryBind = GodotDesignerBridge.Handle("bind",
+            """{"expectedConfigHash":"","dryRun":true,"context":{"namespace":"Game.UI","viewName":"BagView","windowName":"BagWindow","scriptDirectory":"UI/Bag","architectureType":"Game.App"},"operations":[{"op":"batch"}]}""",
+            port);
+        Check(dryBind.Ok && port.RawMetadata == null, "Dry-run bind must not persist metadata.");
+
+        // Apply real batch bind.
+        var bind1 = GodotDesignerBridge.Handle("bind",
+            """{"expectedConfigHash":"","context":{"namespace":"Game.UI","viewName":"BagView","windowName":"BagWindow","scriptDirectory":"UI/Bag","architectureType":"Game.App"},"operations":[{"op":"batch"}]}""",
+            port);
+        Check(bind1.Ok && port.RawMetadata != null && port.SaveCount == 1, "Batch bind should persist metadata.");
+        using var bindDoc1 = System.Text.Json.JsonDocument.Parse(bind1.PayloadJson);
+        var hash1 = bindDoc1.RootElement.GetProperty("configHash").GetString()!;
+        using var dryDoc = System.Text.Json.JsonDocument.Parse(dryBind.PayloadJson);
+        Check(hash1.Length == 64 && dryDoc.RootElement.GetProperty("configHash").GetString() == hash1,
+            "Dry-run and applied batch must produce the same config hash.");
+
+        // Stale expectedConfigHash must fail with conflict and keep previous metadata.
+        var savedBefore = port.RawMetadata;
+        var stale = GodotDesignerBridge.Handle("bind",
+            """{"expectedConfigHash":"","operations":[{"op":"remove","nodePath":"VBox/TitleLabel"}]}""", port);
+        Check(!stale.Ok && stale.ErrorCode == "conflict" && port.RawMetadata == savedBefore && port.SaveCount == 1,
+            "Stale hash must reject bind without modifying metadata.");
+
+        foreach (var invalidField in new[] { "\"kind\":999", "\"mode\":\"999\"" })
+        {
+            var invalidEnum = GodotDesignerBridge.Handle("bind",
+                $$"""{"operations":[{"op":"set","nodePath":"VBox/TitleLabel",{{invalidField}}}]}""", port);
+            Check(!invalidEnum.Ok && port.RawMetadata == savedBefore && port.SaveCount == 1,
+                "Unknown binding kinds and modes must be rejected before saving.");
+        }
+
+        // Save failure must propagate io_error.
+        port.FailNextSave = true;
+        var saveFail = GodotDesignerBridge.Handle("bind",
+            $$"""{"expectedConfigHash":"{{hash1}}","operations":[{"op":"set","nodePath":"VBox/TitleLabel","format":"Title: {0}"}]}""",
+            port);
+        Check(!saveFail.Ok && saveFail.ErrorCode == "io_error" && port.RawMetadata == savedBefore,
+            "Save failure must report io_error and preserve metadata.");
+
+        // Update entry via set.
+        var bind2 = GodotDesignerBridge.Handle("bind",
+            $$"""{"expectedConfigHash":"{{hash1}}","operations":[{"op":"set","nodePath":"VBox/TitleLabel","format":"Title: {0}"}]}""",
+            port);
+        Check(bind2.Ok, "Set bind should succeed.");
+        using var bindDoc2 = System.Text.Json.JsonDocument.Parse(bind2.PayloadJson);
+        var hash2 = bindDoc2.RootElement.GetProperty("configHash").GetString()!;
+        var inspected = GodotDesignerBridge.Handle("inspect", "{}", port);
+        Check(inspected.Ok && hash2 != hash1, "Edited config must be readable with a new hash.");
+        using var afterEdit = System.Text.Json.JsonDocument.Parse(inspected.PayloadJson);
+        var title = afterEdit.RootElement.GetProperty("config").GetProperty("bindings").EnumerateArray()
+            .Single(binding => binding.GetProperty("nodePath").GetString() == "VBox/TitleLabel");
+        Check(afterEdit.RootElement.GetProperty("configHash").GetString() == hash2
+            && title.GetProperty("format").GetString() == "Title: {0}", "Inspect must return the persisted format and hash.");
+
+        // Generate + idempotent regenerate + validate.
+        var gen = GodotDesignerBridge.Handle("generate", $$"""{"expectedConfigHash":"{{hash2}}"}""", port);
+        Check(gen.Ok && port.GenerateNotifyCount == 1, "Generate must write files and notify.");
+        using var genDoc = System.Text.Json.JsonDocument.Parse(gen.PayloadJson);
+        Check(genDoc.RootElement.GetProperty("writtenCount").GetInt32() == 4, "First generate writes 4 files.");
+        var regen = GodotDesignerBridge.Handle("generate", "{}", port);
+        using var regenDoc = System.Text.Json.JsonDocument.Parse(regen.PayloadJson);
+        Check(regen.Ok && regenDoc.RootElement.GetProperty("writtenCount").GetInt32() == 0, "Regenerate must be idempotent.");
+
+        // Delete a node in the live scene -> validate & generate must fail without touching files.
+        var windowGenPath = Path.Combine(bridgeProject.FullName, "UI", "Bag", "BagWindow.g.cs");
+        var windowGenBefore = File.ReadAllText(windowGenPath);
+        port.Nodes.Remove("VBox/TitleLabel");
+        var valBroken = GodotDesignerBridge.Handle("validate", "{}", port);
+        Check(!valBroken.Ok && valBroken.ErrorCode == "validation_failed", "Missing node must fail validate.");
+        var genBroken = GodotDesignerBridge.Handle("generate", "{}", port);
+        Check(!genBroken.Ok && genBroken.ErrorCode == "validation_failed" && File.ReadAllText(windowGenPath) == windowGenBefore,
+            "Failed generate must keep existing generated file intact.");
+        var removeMissing = GodotDesignerBridge.Handle("bind",
+            $$"""{"expectedConfigHash":"{{hash2}}","operations":[{"op":"remove","nodePath":"VBox/TitleLabel"}]}""", port);
+        Check(removeMissing.Ok, "Removing broken binding must succeed.");
+        var valFixed = GodotDesignerBridge.Handle("validate", "{}", port);
+        Check(valFixed.Ok, "Validate after removing broken binding must pass.");
+    }
+    finally
+    {
+        bridgeProject.Delete(recursive: true);
+    }
+}
+
 Console.WriteLine("Editor.Core + Godot Designer smoke checks passed.");
+
+file sealed class SmokeScenePort : IGodotUiScenePort
+{
+    public SmokeScenePort(string root, string scenePath, string windowName, Dictionary<string, GodotDesignerSceneNodeInfo> nodes)
+    {
+        ProjectRoot = root;
+        ScenePath = scenePath;
+        WindowName = windowName;
+        Nodes = nodes;
+    }
+
+    public string ProjectRoot { get; }
+    public string ScenePath { get; }
+    public string WindowName { get; }
+    public Dictionary<string, GodotDesignerSceneNodeInfo> Nodes { get; }
+    public string? RawMetadata { get; private set; }
+    public int SaveCount { get; private set; }
+    public int GenerateNotifyCount { get; private set; }
+    public bool FailNextSave { get; set; }
+
+    public bool TryResolveTarget(string? scenePath, string? windowPath, bool allowOpen,
+        out GodotUiTarget? target, out string errorCode, out string message)
+    {
+        target = new GodotUiTarget(ScenePath, ".", WindowName, RawMetadata, Nodes,
+            cfg => cfg.Bindings.Select(b => b.NodePath).Distinct(StringComparer.Ordinal)
+                .Where(Nodes.ContainsKey).ToDictionary(p => p, p => Nodes[p], StringComparer.Ordinal));
+        errorCode = string.Empty;
+        message = string.Empty;
+        return true;
+    }
+
+    public bool TrySaveMetadata(GodotUiTarget target, string json, bool saveScene,
+        out string errorCode, out string message)
+    {
+        if (FailNextSave)
+        {
+            FailNextSave = false;
+            errorCode = "io_error";
+            message = "Simulated save failure.";
+            return false;
+        }
+        RawMetadata = json;
+        if (saveScene) SaveCount++;
+        errorCode = string.Empty;
+        message = string.Empty;
+        return true;
+    }
+
+    public void NotifyGenerated(GodotUiTarget target, bool anyModified)
+    {
+        if (anyModified) GenerateNotifyCount++;
+    }
+}

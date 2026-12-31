@@ -61,7 +61,7 @@ $unityFiles.Add("$upm/Editor/Core.meta", "$core.meta")
 $unityFiles.Add("$upm/Editor/ObfEditorStatus.cs", $status)
 $unityFiles.Add("$upm/Editor/ObfEditorStatus.cs.meta", "$status.meta")
 $godotFiles.Add('addons/obf/ObfEditorStatus.cs', $status)
-foreach ($name in 'addons/obf/plugin.cfg','addons/obf/ObfGodotEditor.cs','obf-ui.example.json') {
+foreach ($name in 'addons/obf/plugin.cfg','addons/obf/ObfGodotEditor.cs','addons/obf/ObfGodotUiBridge.cs','obf-ui.example.json') {
     $godotFiles.Add($name, "$godot/$name")
 }
 $godotDesigner = Join-Path $godot 'addons/obf/Designer'
@@ -82,7 +82,7 @@ $plugin = [IO.File]::ReadAllText($godotFiles['addons/obf/ObfGodotEditor.cs'])
 foreach ($api in 'ISerializationListener','IsPlayingScene()','EditorStatusHost','ObFramework.Plugins.UI.UIViewRegistry','ObfUiDesignerDock') {
     if (!$plugin.Contains($api)) { throw "Godot editor is missing $api" }
 }
-foreach ($name in 'GodotDesignerModels.cs','GodotDesignerMetadataCodec.cs','GodotDesignerValidator.cs','GodotDesignerCodeGenerator.cs','ObfUiDesignerDock.cs') {
+foreach ($name in 'GodotDesignerModels.cs','GodotDesignerMetadataCodec.cs','GodotDesignerValidator.cs','GodotDesignerCodeGenerator.cs','GodotDesignerBridge.cs','ObfUiDesignerDock.cs') {
     if (!$godotFiles.ContainsKey("addons/obf/Designer/$name")) { throw "Missing Godot designer file $name" }
 }
 $assembly = Get-Content -Raw -LiteralPath "$unity/Editor/ObFramework.Adapter.Unity.Editor.asmdef" | ConvertFrom-Json
